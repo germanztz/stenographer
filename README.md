@@ -1,0 +1,119 @@
+# stenographer.py
+
+Graba en **un único fichero OGG/Opus comprimido** todo el audio que entra y sale del equipo:
+
+* **todos los micrófonos**: internos, USB, jack, cascos y **Bluetooth**;
+* **todo lo que suena por cualquier salida**: altavoces internos, HDMI/DisplayPort,
+  USB, jack y Bluetooth.
+
+Todo se mezcla en tiempo real: no hay que configurar sinks virtuales, loopbacks
+ni elegir un dispositivo "por defecto".
+
+```
+$ ./stenographer.py --list
+Backend: PipeWire   (9 dispositivos)
+
+TIPO        DEF  ID    DESCRIPCION
+microfono        59    MateView GT Estéreo digital (IEC958)
+                          alsa_input.usb-Dialog_Semiconductor...iec958-stereo
+altavoz          63    Alder Lake ... Speaker
+                          alsa_output.pci-0000_00_1f.3...HiFi__Speaker__sink
+microfono   *    65    Alder Lake ... Digital Microphone
+                          alsa_input.pci-0000_00_1f.3...HiFi__Mic1__source
+microfono        90    Baseus Bass EH10 NC
+                          bluez_input.A4_40_3E_22_CD_1E.0
+altavoz     *    93    Baseus Bass EH10 NC
+                          bluez_output.A4_40_3E_22_CD_1E.1
+```
+
+## Requisitos
+
+* Linux con **PipeWire** (recomendado) o **PulseAudio**.
+* Python 3.10 o superior y `ffmpeg` con soporte para `libopus` (salida OGG predeterminada).
+* Sin dependencias de Python. Se puede elegir WAV con `--format wav`.
+* Utilidades del servidor de audio:
+
+  | Servidor    | Paquetes                                             |
+  |-------------|------------------------------------------------------|
+  | PipeWire    | `pipewire`, `pipewire-bin` (Debian/Ubuntu) / `pipewire-tools` (Arch) |
+  | PulseAudio  | `pulseaudio-utils`                                    |
+
+  El script detecta solo cuál usar (`--backend` para forzarlo).
+
+## Uso
+
+```bash
+./stenographer.py                        # todo, fichero grabacion-<fecha>.ogg
+./stenographer.py -o reunion.ogg         # nombre de salida
+./stenographer.py --format wav -o reunion.wav # WAV sin comprimir
+./stenographer.py --duration 600         # 10 minutos y termina
+./stenographer.py --no-mics              # solo lo que suena por los altavoces
+./stenographer.py --monitors default     # solo salida por defecto + micrófonos
+./stenographer.py --mix avg              # si satura al mezclar muchas fuentes
+./stenographer.py --include "Baseus|USB" # solo dispositivos que encajen
+./stenographer.py --exclude "HDMI"       # excluir por patrón
+./stenographer.py --rescan 2             # buscar cambios cada 2 s
+```
+
+`Ctrl+C` (o `SIGTERM`) cierra el fichero correctamente. Durante la grabación se
+pueden conectar/desconectar dispositivos (por ejemplo unos auriculares
+Bluetooth): el script los detecta y los añade/retira en caliente.
+
+### Opciones principales
+
+| Opción | Descripción |
+|---|---|
+| `-o, --output FICHERO` | fichero de salida (por defecto `grabacion-AAAAMMDD-HHMMSS.ogg`) |
+| `--format {ogg,wav}` | formato de salida (OGG/Opus comprimido por defecto) |
+| `-d, --duration SEG` | parar tras N segundos |
+| `--rate HZ` | frecuencia de muestreo (defecto 48000) |
+| `--channels {1,2}` | mono o estéreo (defecto 2) |
+| `--mix {auto,sum,avg}` | `auto`: media solo de las fuentes con señal (defecto); `sum`: suma directa; `avg`: media de todas |
+| `--monitors {all,default,none}` | qué salidas capturar (defecto `all`) |
+| `--no-mics`, `--no-speakers` | desactivar un tipo de fuente |
+| `--include REGEX`, `--exclude REGEX` | filtrar por nombre/descripción |
+| `--rescan SEG` | reescanear dispositivos cada N s (0 = nunca, defecto 5) |
+| `--chunk-ms MS`, `--latency-ms MS` | tamaño de bloque de mezcla y latencia pedida |
+| `--backend {auto,pipewire,pulse}` | servidor de audio |
+| `--list` | listar dispositivos y salir |
+
+## Cómo funciona
+
+1. Enumera los dispositivos del servidor de audio:
+   * PipeWire: `pw-dump` (JSON de nodos `Audio/Source` y `Audio/Sink`).
+   * PulseAudio: `pactl list sources` (los `.monitor` son las salidas).
+2. Lanza **un proceso de captura por dispositivo** (`pw-record`, o `parec`),
+   todos al mismo formato: `s16le`, 48 kHz, 1/2 canales. El servidor se encarga
+   de remuestrear cada dispositivo (incluidos los Bluetooth, que suelen ir a
+   8/16 kHz).
+3. Las salidas se capturan con `-P stream.capture.sink=true`, que engancha la
+   captura a los **puertos monitor** del sink: es exactamente lo que se está
+   reproduciendo, sin crear sinks virtuales ni loopbacks.
+4. Un bucle con reloj de pared mezcla bloques de 100 ms (suma con control de
+   picos y ganancia automática) y codifica el resultado a OGG/Opus a 64 kbit/s.
+   Una salida inactiva
+   aporta silencio, no bloquea la grabación.
+5. Al parar normalmente, ffmpeg finaliza el contenedor OGG. `--format wav`
+   genera PCM sin comprimir y actualiza la cabecera durante la grabación.
+
+## Limitaciones y consejos
+
+* **Bluetooth**: hay que conectar los auriculares/cascos antes o durante la
+  grabación. En modo manos libres (HFP) el micrófono baja a 8/16 kHz y la
+  calidad es la que es; PipeWire remuestrea a 48 kHz. Algunos dispositivos no
+  empiezan a entregar audio por su "monitor" hasta que suena algo por ellos.
+* Los micrófonos captan también lo que sale por los altavoces (eco). Es normal
+  al grabar "todo"; con cascos no ocurre.
+* Con muchas fuentes a la vez, `--mix sum` puede saturar: usa `--mix avg` o
+  `--mix auto` (por defecto).
+* Coste orientativo: 9 dispositivos ≈ 10 % de un núcleo. OGG/Opus estéreo a
+  64 kbit/s ocupa aproximadamente 0,5 MB/minuto.
+* Transcribir: los motores tipo Whisper (`faster-whisper`, `whisper.cpp`)
+  aceptan OGG/Opus directamente.
+
+## Instalación
+
+```bash
+chmod +x stenographer.py
+mkdir -p ~/.local/bin && cp stenographer.py ~/.local/bin/
+```

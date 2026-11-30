@@ -1,0 +1,841 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+stenographer.py - graba TODO el audio del equipo en un unico fichero OGG/Opus.
+
+Captura a la vez:
+  * todos los microfonos: internos, USB, jack, cascos y Bluetooth,
+  * todo lo que suena por cualquier altavoz/salida: altavoces internos,
+    HDMI/DisplayPort, USB, jack y Bluetooth (via el "monitor" de cada sink),
+
+mezcla las fuentes en tiempo real y lo escribe en un solo OGG/Opus.
+
+Backends soportados (Linux):
+  * PipeWire   -> pw-dump + pw-record      (recomendado)
+  * PulseAudio -> pactl + parec
+
+Sin dependencias de Python. Para la salida comprimida OGG/Opus se necesita ffmpeg.
+
+Ejemplos:
+    ./stenographer.py --list
+    ./stenographer.py                          # todo -> grabacion-<fecha>.ogg
+    ./stenographer.py -o reunion.ogg
+    ./stenographer.py --format wav -o reunion.wav
+    ./stenographer.py --no-mics --monitors default   # solo lo que suena
+    ./stenographer.py --include "Baseus|Digital" --duration 600
+    ./stenographer.py --mix avg                # si satura al sumar fuentes
+
+Detener: Ctrl+C (cierra el fichero correctamente).
+"""
+
+from __future__ import annotations
+
+import argparse
+import array
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+
+VERSION = "1.0"
+SAMPLE_BYTES = 2                      # s16le
+# Un pico por debajo de esto (~ -42 dBFS) se considera silencio al repartir ganancia.
+ACTIVE_PEAK = 256
+READ_SIZE = 1 << 16                   # bytes por lectura de cada captura
+
+
+# --------------------------------------------------------------------------
+# utilidades
+# --------------------------------------------------------------------------
+def log(msg: str) -> None:
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+
+
+def warn(msg: str) -> None:
+    print(f"[{time.strftime('%H:%M:%S')}] AVISO: {msg}", file=sys.stderr, flush=True)
+
+
+def human_size(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024
+    return f"{n:.1f} GB"
+
+
+def human_time(seconds: float) -> str:
+    seconds = int(seconds)
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m}:{s:02d}"
+
+
+def run(cmd: list[str], timeout: float = 10.0) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+class BackendError(RuntimeError):
+    pass
+
+
+# --------------------------------------------------------------------------
+# dispositivos
+# --------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Source:
+    """Un dispositivo capturable."""
+
+    key: str            # identificador para el backend (id de nodo o nombre PA)
+    kind: str           # "mic" | "speaker"
+    name: str           # nombre tecnico
+    label: str          # descripcion legible
+    sink: str           # para "speaker": nombre del sink al que pertenece
+    default: bool = False
+
+    @property
+    def kind_label(self) -> str:
+        return "microfono" if self.kind == "mic" else "altavoz"
+
+
+class Backend:
+    name = "?"
+    tools: tuple[str, ...] = ()
+
+    def available(self) -> bool:
+        return all(shutil.which(t) for t in self.tools)
+
+    def missing(self) -> list[str]:
+        return [t for t in self.tools if not shutil.which(t)]
+
+    def enumerate(self) -> list[Source]:            # pragma: no cover - interfaz
+        raise NotImplementedError
+
+    def record_command(self, src: Source, rate: int, channels: int,
+                       latency_ms: int) -> list[str]:  # pragma: no cover
+        raise NotImplementedError
+
+
+class PipeWireBackend(Backend):
+    name = "PipeWire"
+    tools = ("pw-dump", "pw-record")
+
+    def _dump(self) -> list[dict]:
+        try:
+            r = run(["pw-dump"])
+        except subprocess.TimeoutExpired:
+            raise BackendError("pw-dump no responde (servidor PipeWire colgado?)")
+        if r.returncode != 0:
+            raise BackendError((r.stderr or "pw-dump fallo").strip())
+        try:
+            return json.loads(r.stdout)
+        except json.JSONDecodeError:
+            raise BackendError("pw-dump devolvio algo que no es JSON")
+
+    def _default_names(self) -> set[str]:
+        """Nombres configurados como origen/destino por defecto."""
+        if not shutil.which("pw-metadata"):
+            return set()
+        try:
+            r = run(["pw-metadata", "-n", "default"])
+        except Exception:
+            return set()
+        names: set[str] = set()
+        for line in r.stdout.splitlines():
+            m = re.search(
+                r"key:'default\.audio\.(?:sink|source)'\s+value:'([^']*)'", line)
+            if not m:
+                continue
+            try:
+                names.add(json.loads(m.group(1))["name"])
+            except Exception:
+                pass
+        return names
+
+    def enumerate(self) -> list[Source]:
+        dump = self._dump()
+        defaults = self._default_names()
+        out: list[Source] = []
+        for obj in dump:
+            if obj.get("type") != "PipeWire:Interface:Node":
+                continue
+            props = (obj.get("info") or {}).get("props") or {}
+            mclass = props.get("media.class") or ""
+            name = props.get("node.name") or ""
+            if not name or not obj.get("id"):
+                continue
+            label = props.get("node.description") or props.get("node.nick") or name
+
+            if mclass == "Audio/Sink":
+                out.append(Source(str(obj["id"]), "speaker", name, label,
+                                  name, name in defaults))
+            elif mclass == "Audio/Source":
+                # Los "*.monitor" que publica pipewire-pulse ya los cubrimos
+                # capturando el sink directamente: evita duplicar audio.
+                if name.endswith(".monitor"):
+                    continue
+                out.append(Source(str(obj["id"]), "mic", name, label,
+                                  name, name in defaults))
+        return out
+
+    def record_command(self, src: Source, rate: int, channels: int,
+                       latency_ms: int) -> list[str]:
+        cmd = [
+            "pw-record",
+            "--target", src.key,
+            "--raw",
+            "--format", "s16",
+            "--rate", str(rate),
+            "--channels", str(channels),
+            "--latency", f"{latency_ms}ms",
+        ]
+        if src.kind == "speaker":
+            # Convierte la captura en una lectura de los puertos monitor del sink.
+            cmd += ["-P", "stream.capture.sink=true"]
+        cmd.append("-")                     # PCM crudo por stdout
+        return cmd
+
+
+class PulseBackend(Backend):
+    name = "PulseAudio"
+    tools = ("pactl", "parec")
+
+    def _get(self, what: str) -> str:
+        try:
+            r = run(["pactl", what])
+            return r.stdout.strip() if r.returncode == 0 else ""
+        except Exception:
+            return ""
+
+    def enumerate(self) -> list[Source]:
+        try:
+            r = run(["pactl", "list", "sources"])
+        except subprocess.TimeoutExpired:
+            raise BackendError("pactl no responde")
+        if r.returncode != 0:
+            raise BackendError((r.stderr or "pactl list sources fallo").strip())
+
+        default_source = self._get("get-default-source")
+        default_sink = self._get("get-default-sink")
+
+        out: list[Source] = []
+        cur: dict[str, str] = {}
+
+        def flush() -> None:
+            name = cur.get("Name")
+            if not name:
+                return
+            desc = cur.get("Description") or name
+            monitor_of = cur.get("Monitor of Sink", "").strip()
+            if monitor_of:
+                out.append(Source(name, "speaker", name, f"Altavoz: {monitor_of}",
+                                  monitor_of, monitor_of == default_sink))
+            else:
+                out.append(Source(name, "mic", name, desc, name,
+                                  name == default_source))
+
+        for line in r.stdout.splitlines():
+            if line.startswith("Source #"):
+                flush()
+                cur = {}
+                continue
+            m = re.match(r"\s*([A-Za-z][A-Za-z ]*?):\s?(.*)$", line)
+            if m:
+                cur[m.group(1).strip()] = m.group(2).strip()
+        flush()
+        return out
+
+    def record_command(self, src: Source, rate: int, channels: int,
+                       latency_ms: int) -> list[str]:
+        return [
+            "parec",
+            f"--device={src.key}",
+            "--raw",
+            "--format=s16le",
+            f"--rate={rate}",
+            f"--channels={channels}",
+            f"--latency-msec={latency_ms}",
+        ]
+
+
+def make_backend(choice: str) -> Backend:
+    classes = []
+    if choice in ("auto", "pipewire"):
+        classes.append(PipeWireBackend)
+    if choice in ("auto", "pulse"):
+        classes.append(PulseBackend)
+
+    problems: list[str] = []
+    for cls in classes:
+        backend = cls()
+        if not backend.available():
+            problems.append(f"{backend.name}: faltan {', '.join(backend.missing())}")
+            continue
+        try:
+            backend.enumerate()
+        except Exception as exc:                     # servidor caido, sin sesion...
+            problems.append(f"{backend.name}: {exc}")
+            continue
+        return backend
+
+    raise SystemExit(
+        "No hay ningun servidor de audio utilizable.\n  "
+        + "\n  ".join(problems)
+        + "\n\nInstala las utilidades segun tu sistema:\n"
+        "  PipeWire   (Debian/Ubuntu): sudo apt install pipewire pipewire-bin\n"
+        "  PipeWire   (Arch)         : sudo pacman -S pipewire pipewire-tools\n"
+        "  PulseAudio (Debian/Ubuntu): sudo apt install pulseaudio-utils\n"
+    )
+
+
+def choose_sources(all_sources: list[Source], args: argparse.Namespace) -> list[Source]:
+    default_sink = next((s.sink for s in all_sources
+                         if s.kind == "speaker" and s.default), None)
+    chosen: list[Source] = []
+    for s in all_sources:
+        if s.kind == "mic":
+            if args.no_mics:
+                continue
+        else:
+            if args.no_speakers or args.monitors == "none":
+                continue
+            if args.monitors == "default" and default_sink and s.sink != default_sink:
+                continue
+        blob = f"{s.label} {s.name}"
+        if args.include and not re.search(args.include, blob, re.I):
+            continue
+        if args.exclude and re.search(args.exclude, blob, re.I):
+            continue
+        chosen.append(s)
+    return chosen
+
+
+def cmd_list(backend: Backend) -> int:
+    sources = backend.enumerate()
+    print(f"Backend: {backend.name}   ({len(sources)} dispositivos)\n")
+    if not sources:
+        print("No se ha encontrado ningun microfono ni ninguna salida.")
+        return 0
+    print(f"{'TIPO':<11} {'DEF':<4} {'ID':<5} DESCRIPCION")
+    for s in sources:
+        kind = "microfono" if s.kind == "mic" else "altavoz"
+        mark = "*" if s.default else ""
+        print(f"{kind:<11} {mark:<4} {s.key:<5} {s.label}")
+        print(f"{'':<11} {'':<4} {'':<5}   {s.name}")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# escritura WAV tolerante a caidas
+# --------------------------------------------------------------------------
+class WavWriter:
+    """WAV PCM 16 bits que mantiene la cabecera actualizada periodicamente,
+    de modo que el fichero sigue siendo legible aunque el proceso muera."""
+
+    def __init__(self, path: str, rate: int, channels: int):
+        self.path = path
+        self.rate = rate
+        self.channels = channels
+        self.data_bytes = 0
+        self._last_header = 0.0
+        self.f = open(path, "wb")
+        self._rewrite_header()
+
+    def _rewrite_header(self) -> None:
+        block = self.channels * SAMPLE_BYTES
+        header = struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF", 36 + self.data_bytes, b"WAVE",
+            b"fmt ", 16, 1, self.channels, self.rate,
+            self.rate * block, block, 16,
+            b"data", self.data_bytes,
+        )
+        self.f.seek(0)
+        self.f.write(header)
+        self.f.seek(0, os.SEEK_END)
+
+    def write(self, data: bytes) -> None:
+        self.f.write(data)
+        self.data_bytes += len(data)
+        now = time.monotonic()
+        if now - self._last_header >= 2.0:
+            self.f.flush()
+            self._rewrite_header()
+            self._last_header = now
+
+    def close(self) -> None:
+        self._rewrite_header()
+        self.f.flush()
+        self.f.close()
+
+
+class OggOpusWriter:
+    """Codifica PCM s16le a OGG/Opus mientras se graba."""
+
+    def __init__(self, path: str, rate: int, channels: int):
+        self.path = path
+        self.data_bytes = 0
+        self._stderr = tempfile.TemporaryFile()
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "s16le", "-ar", str(rate), "-ac", str(channels),
+            "-i", "pipe:0", "-c:a", "libopus", "-b:a", "64k",
+            "-f", "ogg", path,
+        ]
+        try:
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                         stdout=subprocess.DEVNULL,
+                                         stderr=self._stderr, bufsize=0,
+                                         start_new_session=True)
+        except OSError as exc:
+            self._stderr.close()
+            raise RuntimeError("no se pudo iniciar ffmpeg; instálalo para grabar en OGG/Opus") from exc
+
+    def write(self, data: bytes) -> None:
+        if self.proc.poll() is not None:
+            raise RuntimeError(f"ffmpeg terminó durante la grabación: {self._error()}")
+        try:
+            self.proc.stdin.write(data)  # type: ignore[union-attr]
+            self.data_bytes += len(data)
+        except (BrokenPipeError, OSError) as exc:
+            raise RuntimeError(f"falló la codificación OGG/Opus: {self._error()}") from exc
+
+    def _error(self) -> str:
+        self._stderr.seek(0)
+        return self._stderr.read().decode("utf-8", "replace").strip() or "sin más detalles"
+
+    def close(self) -> None:
+        try:
+            if self.proc.stdin and not self.proc.stdin.closed:
+                self.proc.stdin.close()
+            code = self.proc.wait()
+            if code != 0:
+                raise RuntimeError(f"ffmpeg no pudo finalizar el OGG/Opus: {self._error()}")
+        finally:
+            self._stderr.close()
+
+
+# --------------------------------------------------------------------------
+# captura y mezcla
+# --------------------------------------------------------------------------
+class Capture:
+    """Un proceso de grabacion de un dispositivo."""
+
+    def __init__(self, source: Source, backend: Backend, rate: int,
+                 channels: int, latency_ms: int, max_buffer: int):
+        self.source = source
+        self.frames = 0
+        self.buf = bytearray()
+        self.eof = False
+        self._max_buffer = max_buffer
+        self._overflow_warned = False
+        self._stderr = tempfile.TemporaryFile()
+        cmd = backend.record_command(source, rate, channels, latency_ms)
+        try:
+            self.proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=self._stderr, bufsize=0)
+        except OSError as exc:
+            self._stderr.close()
+            raise RuntimeError(f"no se pudo ejecutar {cmd[0]}: {exc}") from exc
+        self.fd = self.proc.stdout.fileno()      # type: ignore[union-attr]
+        self.frame_bytes = channels * SAMPLE_BYTES
+
+    def read_available(self) -> None:
+        if self.eof:
+            return
+        try:
+            data = os.read(self.fd, READ_SIZE)
+        except BlockingIOError:
+            return
+        except OSError:
+            self.eof = True
+            return
+        if not data:
+            self.eof = True
+            return
+        self.buf += data
+        if len(self.buf) > self._max_buffer:
+            # Un stream se ha desincronizado: nos quedamos con lo mas reciente.
+            del self.buf[: len(self.buf) - self._max_buffer]
+            if not self._overflow_warned:
+                self._overflow_warned = True
+                warn(f"\"{self.source.label}\" va retrasado, se descarta el exceso")
+
+    def take(self, n: int) -> bytes:
+        k = min(n, len(self.buf))
+        chunk = bytes(self.buf[:k])
+        del self.buf[:k]
+        self.frames += k // self.frame_bytes
+        return chunk
+
+    def stderr_text(self) -> str:
+        try:
+            self._stderr.seek(0)
+            return self._stderr.read().decode("utf-8", "replace").strip()
+        except Exception:
+            return ""
+
+    def stop(self) -> None:
+        try:
+            if self.proc.poll() is None:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait()
+        except Exception:
+            pass
+        for closeable in (self.proc.stdout, self._stderr):
+            try:
+                if closeable:
+                    closeable.close()
+            except Exception:
+                pass
+
+
+def mix_chunks(chunks: list[bytes], mode: str) -> bytes:
+    """Mezcla trozos PCM s16le del mismo tamano."""
+    if not chunks:
+        return b""
+    if len(chunks) == 1:
+        return chunks[0]
+    if not any(chunks):                     # todo silencio: atajo rapido
+        return b"\x00" * len(chunks[0])
+
+    arrays: list[array.array] = []
+    for chunk in chunks:
+        a = array.array("h")
+        a.frombytes(chunk)
+        arrays.append(a)
+
+    if mode == "avg":
+        divisor = len(arrays)
+    elif mode == "auto":
+        active = 0
+        for a in arrays:
+            if a and max(max(a), -min(a)) >= ACTIVE_PEAK:
+                active += 1
+        divisor = max(1, active)
+    else:                                   # "sum"
+        divisor = 1
+
+    acc = arrays[0].tolist()
+    for a in arrays[1:]:
+        other = a.tolist()
+        acc = [x + y for x, y in zip(acc, other)]
+
+    if divisor > 1:
+        acc = [v // divisor for v in acc]
+
+    for i, v in enumerate(acc):
+        if v > 32767:
+            acc[i] = 32767
+        elif v < -32768:
+            acc[i] = -32768
+
+    return array.array("h", acc).tobytes()
+
+
+def record(backend: Backend, args: argparse.Namespace) -> int:
+    all_sources = backend.enumerate()
+    chosen = choose_sources(all_sources, args)
+    if not chosen:
+        log("No hay ningun dispositivo que encaje con los filtros.")
+        log("Usa --list para ver los disponibles.")
+        return 2
+
+    extension = "ogg" if args.format == "ogg" else "wav"
+    out_path = args.output or time.strftime(f"grabacion-%Y%m%d-%H%M%S.{extension}")
+    channels = args.channels
+    rate = args.rate
+    chunk_bytes = int(round(rate * args.chunk_ms / 1000.0)) * channels * SAMPLE_BYTES
+    chunk_seconds = chunk_bytes / float(rate * channels * SAMPLE_BYTES)
+    max_buffer = rate * channels * SAMPLE_BYTES * 2      # 2 s de margen
+
+    log(f"Grabando en {out_path}")
+    log(f"{len(chosen)} dispositivos -> {rate} Hz, {channels} canal(es), "
+        f"bloques de {args.chunk_ms} ms, mezcla '{args.mix}'")
+    for s in chosen:
+        log(f"  + {s.kind_label:<10} {s.label}  [{s.name}]")
+
+    stop = {"flag": False}
+
+    def handle_signal(signum, frame):
+        stop["flag"] = True
+
+    old_handlers = {}
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        try:
+            old_handlers[sig] = signal.signal(sig, handle_signal)
+        except (ValueError, OSError):
+            pass
+
+    streams: dict[str, Capture] = {}
+    writer: WavWriter | OggOpusWriter | None = None
+    written = 0                       # muestras por canal escritas
+    started = time.monotonic()
+    last_status = started
+    stats: dict[tuple[str, str], float] = {}
+
+    def drop(key: str, reason: str, quiet: bool = False) -> None:
+        stream = streams.pop(key, None)
+        if not stream:
+            return
+        err = stream.stderr_text()
+        stream.stop()
+        kind, label = stream.source.kind_label, stream.source.label
+        key_id = (kind, label)
+        stats[key_id] = max(stream.frames / float(rate),
+                            stats.get(key_id, 0.0))
+        if quiet:
+            return
+        extra = f" ({reason})" if reason else ""
+        if err:
+            extra += f": {err.splitlines()[-1][:160]}"
+        log(f"  - {kind:<10} {label}{extra}")
+
+    def sync() -> None:
+        try:
+            current = backend.enumerate()
+        except Exception as exc:
+            warn(f"no se pudo reescanear dispositivos: {exc}")
+            return
+        wanted = {s.key: s for s in choose_sources(current, args)}
+        # quitar los que ya no existen o cuyo proceso murio
+        for key in list(streams):
+            if key not in wanted:
+                drop(key, "ya no disponible")
+            elif streams[key].eof:
+                drop(key, "la captura termino")
+        # anadir nuevos (por ejemplo un Bluetooth que se conecta despues)
+        for key, src in wanted.items():
+            if key in streams:
+                continue
+            try:
+                streams[key] = Capture(src, backend, rate, channels,
+                                       args.latency_ms, max_buffer)
+                log(f"  + {src.kind_label:<10} {src.label}  [{src.name}]")
+            except Exception as exc:
+                warn(f"no se pudo abrir \"{src.label}\": {exc}")
+
+    try:
+        for src in chosen:
+            try:
+                streams[src.key] = Capture(src, backend, rate, channels,
+                                           args.latency_ms, max_buffer)
+            except Exception as exc:
+                warn(f"no se pudo abrir \"{src.label}\": {exc}")
+        if not streams:
+            log("No se pudo abrir ningun dispositivo.")
+            return 2
+
+        try:
+            writer = (OggOpusWriter(out_path, rate, channels)
+                      if args.format == "ogg" else WavWriter(out_path, rate, channels))
+        except (OSError, RuntimeError) as exc:
+            log(f"No se pudo crear el fichero {out_path}: {exc}")
+            return 1
+
+        # Pequeno calentamiento: espera a que lleguen los primeros bloques.
+        warm_deadline = time.monotonic() + 0.5
+        while time.monotonic() < warm_deadline and not stop["flag"]:
+            ready = [c for c in streams.values() if len(c.buf) >= chunk_bytes]
+            if len(ready) >= len(streams):
+                break
+            fds = [c.fd for c in streams.values() if not c.eof]
+            if not fds:
+                break
+            r, _, _ = select.select(fds, [], [], 0.05)
+            for c in streams.values():
+                if c.fd in r:
+                    c.read_available()
+
+        deadline = time.monotonic()
+        next_scan = time.monotonic() + args.rescan
+        limit_samples = int(args.duration * rate) if args.duration else None
+
+        while not stop["flag"]:
+            now = time.monotonic()
+            timeout = max(0.0, min(deadline - now, chunk_seconds))
+
+            fds = [c.fd for c in streams.values() if not c.eof]
+            if fds:
+                try:
+                    ready, _, _ = select.select(fds, [], [], timeout)
+                except InterruptedError:
+                    ready = []
+                if ready:
+                    by_fd = {c.fd: c for c in streams.values()}
+                    for fd in ready:
+                        stream = by_fd.get(fd)
+                        if stream is not None:
+                            stream.read_available()
+            else:
+                time.sleep(timeout)
+
+            now = time.monotonic()
+            if now < deadline:
+                continue
+
+            # ---- un bloque de audio ----
+            parts: list[bytes] = []
+            for stream in list(streams.values()):
+                data = stream.take(chunk_bytes)
+                if len(data) < chunk_bytes:
+                    data += b"\x00" * (chunk_bytes - len(data))
+                parts.append(data)
+
+            writer.write(mix_chunks(parts, args.mix) or b"\x00" * chunk_bytes)
+            written += chunk_bytes // (channels * SAMPLE_BYTES)
+
+            deadline += chunk_seconds
+            if deadline < now - 1.0:            # nos hemos quedado muy atras
+                deadline = now
+
+            if limit_samples is not None and written >= limit_samples:
+                log("Duracion alcanzada.")
+                break
+
+            if args.rescan > 0 and now >= next_scan:
+                sync()
+                next_scan = now + args.rescan
+
+            if now - last_status >= 60:
+                last_status = now
+                log(f"grabando... {human_time(written / rate)}, "
+                    f"{human_size(writer.data_bytes)}, {len(streams)} dispositivos")
+
+    except KeyboardInterrupt:
+        log("Interrumpido por el usuario.")
+    finally:
+        for key in list(streams):
+            drop(key, "", quiet=True)
+        if writer is not None:
+            writer.close()
+        for sig, handler in old_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except Exception:
+                pass
+
+    if writer is None:
+        return 2
+
+    elapsed = written / float(rate)
+    log(f"Fichero cerrado: {out_path}")
+    try:
+        output_size = os.path.getsize(out_path)
+    except OSError:
+        output_size = writer.data_bytes
+    log(f"Duracion: {human_time(elapsed)} ({elapsed:.1f} s)  "
+        f"Tamano: {human_size(output_size)}")
+    if stats:
+        log("Audio aportado por dispositivo:")
+        for (kind, label), seconds in stats.items():
+            log(f"  {kind:<10} {label}: {human_time(seconds)}")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+def build_parser() -> argparse.ArgumentParser:
+    epilog = """\
+ejemplos:
+  %(prog)s --list
+  %(prog)s -o clase.ogg
+  %(prog)s --format wav -o clase.wav
+  %(prog)s --monitors default        solo la salida por defecto + microfonos
+  %(prog)s --no-mics                 solo lo que suena por los altavoces
+  %(prog)s --mix avg                 evita saturacion al sumar muchas fuentes
+  %(prog)s --include "USB|Baseus"    solo dispositivos que encajen
+  %(prog)s --duration 300            graba 5 minutos
+"""
+    p = argparse.ArgumentParser(
+        prog="stenographer.py",
+        description="Graba todos los microfonos y todo el sonido de salida "
+                    "(altavoces) del equipo en un unico fichero OGG/Opus.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=epilog,
+    )
+    p.add_argument("-o", "--output", metavar="FICHERO",
+                   help="fichero de salida (por defecto: grabacion-AAAAMMDD-HHMMSS.ogg)")
+    p.add_argument("--format", choices=("ogg", "wav"), default="ogg",
+                   help="formato de salida: ogg (Opus comprimido, defecto) o wav")
+    p.add_argument("-d", "--duration", type=float, metavar="SEGUNDOS",
+                   help="detenerse tras N segundos de grabacion")
+    p.add_argument("--rate", type=int, default=48000, metavar="HZ",
+                   help="frecuencia de muestreo (por defecto 48000)")
+    p.add_argument("--channels", type=int, default=2, choices=(1, 2),
+                   help="1 = mono, 2 = estereo (por defecto 2)")
+    p.add_argument("--chunk-ms", type=int, default=100, metavar="MS",
+                   help="tamano de bloque de mezcla (por defecto 100)")
+    p.add_argument("--latency-ms", type=int, default=100, metavar="MS",
+                   help="latencia pedida a cada captura (por defecto 100)")
+    p.add_argument("--mix", choices=("auto", "sum", "avg"), default="auto",
+                   help="auto: media solo de las fuentes con senal (defecto); "
+                        "sum: suma directa; avg: media de todas")
+    p.add_argument("--rescan", type=float, default=5.0, metavar="SEGUNDOS",
+                   help="cada cuanto buscar dispositivos nuevos/desconectados "
+                        "(0 = no reescanear; por defecto 5)")
+    p.add_argument("--monitors", choices=("all", "default", "none"), default="all",
+                   help="que salidas capturar: all (defecto), default o none")
+    p.add_argument("--no-mics", action="store_true",
+                   help="no capturar microfonos")
+    p.add_argument("--no-speakers", action="store_true",
+                   help="no capturar altavoces/salidas")
+    p.add_argument("--include", metavar="REGEX",
+                   help="solo dispositivos cuyo nombre/descripcion encaje")
+    p.add_argument("--exclude", metavar="REGEX",
+                   help="excluir dispositivos cuyo nombre/descripcion encaje")
+    p.add_argument("--backend", choices=("auto", "pipewire", "pulse"), default="auto",
+                   help="servidor de audio a usar (por defecto: autodetectar)")
+    p.add_argument("--list", action="store_true",
+                   help="listar dispositivos y salir")
+    p.add_argument("--version", action="version",
+                   version=f"%(prog)s {VERSION}")
+    return p
+
+
+def validate(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if not 8000 <= args.rate <= 192000:
+        parser.error("--rate debe estar entre 8000 y 192000")
+    if not 20 <= args.chunk_ms <= 1000:
+        parser.error("--chunk-ms debe estar entre 20 y 1000")
+    if not 10 <= args.latency_ms <= 2000:
+        parser.error("--latency-ms debe estar entre 10 y 2000")
+    if args.duration is not None and args.duration <= 0:
+        parser.error("--duration debe ser mayor que 0")
+    if args.rescan < 0:
+        parser.error("--rescan no puede ser negativo")
+    for pattern in (args.include, args.exclude):
+        if pattern:
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                parser.error(f"expresion regular no valida ({pattern}): {exc}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    validate(parser, args)
+
+    backend = make_backend(args.backend)
+    if args.list:
+        return cmd_list(backend)
+    return record(backend, args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
