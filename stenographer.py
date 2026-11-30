@@ -54,8 +54,10 @@ READ_SIZE = 1 << 16                   # bytes por lectura de cada captura
 CONFIG_NAME = "stenographer.yaml"
 CONFIG_DEFAULTS = {
     "output": None,
+    "store_folder": ".",
     "format": "ogg",
     "duration": None,
+    "split_seconds": 300,
     "rate": 48000,
     "channels": 2,
     "chunk_ms": 100,
@@ -73,10 +75,12 @@ CONFIG_TEMPLATE = """# Opciones predeterminadas de stenographer.py.
 # Los argumentos pasados por linea de comandos tienen prioridad.
 output:
   file: null              # Ruta de salida; null crea grabacion-<fecha>.ogg.
+  folder: .                # Carpeta de destino; por defecto, el directorio actual.
   format: ogg              # ogg (Opus comprimido) o wav (PCM sin comprimir).
 
 capture:
   duration: null           # Duracion en segundos; null graba hasta Ctrl+C. Ej.: 300.
+  split_seconds: 300       # Segundos por fichero; 0 desactiva. Ej.: 600 (10 min).
   rate: 48000              # Frecuencia: entre 8000 y 192000 Hz. Ej.: 44100.
   channels: 2              # Canales: 1 (mono) o 2 (estereo).
   chunk_ms: 100             # Bloque de mezcla: 20 a 1000 ms. Ej.: 200.
@@ -95,8 +99,10 @@ backend:
   type: auto                # auto, pipewire o pulse.
 """
 CONFIG_SECTION_KEYS = {
-    "output.file": "output", "output.format": "format",
+    "output.file": "output", "output.folder": "store_folder",
+    "output.format": "format",
     "capture.duration": "duration", "capture.rate": "rate",
+    "capture.split_seconds": "split_seconds",
     "capture.channels": "channels", "capture.chunk_ms": "chunk_ms",
     "capture.latency_ms": "latency_ms", "capture.mix": "mix",
     "devices.monitors": "monitors", "devices.no_mics": "no_mics",
@@ -601,6 +607,12 @@ def mix_chunks(chunks: list[bytes], mode: str) -> bytes:
     return array.array("h", acc).tobytes()
 
 
+def segment_path(path: str, segment: int) -> str:
+    """Devuelve el nombre de una partición posterior al primer fichero."""
+    root, extension = os.path.splitext(path)
+    return f"{root}-{segment:03d}{extension}"
+
+
 def record(backend: Backend, args: argparse.Namespace) -> int:
     all_sources = backend.enumerate()
     chosen = choose_sources(all_sources, args)
@@ -610,7 +622,18 @@ def record(backend: Backend, args: argparse.Namespace) -> int:
         return 2
 
     extension = "ogg" if args.format == "ogg" else "wav"
-    out_path = args.output or time.strftime(f"grabacion-%Y%m%d-%H%M%S.{extension}")
+    output_name = args.output or time.strftime(f"grabacion-%Y%m%d-%H%M%S.{extension}")
+    if os.path.isabs(output_name):
+        out_path = output_name
+    else:
+        out_path = os.path.join(os.path.expanduser(args.store_folder), output_name)
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    except OSError as exc:
+        log(f"No se pudo crear la carpeta de salida para {out_path}: {exc}")
+        return 1
+    base_path = out_path
+    output_files = [out_path]
     channels = args.channels
     rate = args.rate
     chunk_bytes = int(round(rate * args.chunk_ms / 1000.0)) * channels * SAMPLE_BYTES
@@ -638,6 +661,9 @@ def record(backend: Backend, args: argparse.Namespace) -> int:
     streams: dict[str, Capture] = {}
     writer: WavWriter | OggOpusWriter | None = None
     written = 0                       # muestras por canal escritas
+    segment_written = 0
+    segment_index = 0
+    split_samples = args.split_seconds * rate if args.split_seconds else None
     started = time.monotonic()
     last_status = started
     stats: dict[tuple[str, str], float] = {}
@@ -751,7 +777,9 @@ def record(backend: Backend, args: argparse.Namespace) -> int:
                 parts.append(data)
 
             writer.write(mix_chunks(parts, args.mix) or b"\x00" * chunk_bytes)
-            written += chunk_bytes // (channels * SAMPLE_BYTES)
+            block_samples = chunk_bytes // (channels * SAMPLE_BYTES)
+            written += block_samples
+            segment_written += block_samples
 
             deadline += chunk_seconds
             if deadline < now - 1.0:            # nos hemos quedado muy atras
@@ -760,6 +788,21 @@ def record(backend: Backend, args: argparse.Namespace) -> int:
             if limit_samples is not None and written >= limit_samples:
                 log("Duracion alcanzada.")
                 break
+
+            if split_samples is not None and segment_written >= split_samples:
+                writer.close()
+                writer = None
+                segment_index += 1
+                out_path = segment_path(base_path, segment_index)
+                try:
+                    writer = (OggOpusWriter(out_path, rate, channels)
+                              if args.format == "ogg" else WavWriter(out_path, rate, channels))
+                except (OSError, RuntimeError) as exc:
+                    log(f"No se pudo crear el siguiente fichero {out_path}: {exc}")
+                    return 1
+                output_files.append(out_path)
+                segment_written = 0
+                log(f"Nuevo fichero: {out_path}")
 
             if args.rescan > 0 and now >= next_scan:
                 sync()
@@ -787,13 +830,14 @@ def record(backend: Backend, args: argparse.Namespace) -> int:
         return 2
 
     elapsed = written / float(rate)
-    log(f"Fichero cerrado: {out_path}")
-    try:
-        output_size = os.path.getsize(out_path)
-    except OSError:
-        output_size = writer.data_bytes
-    log(f"Duracion: {human_time(elapsed)} ({elapsed:.1f} s)  "
-        f"Tamano: {human_size(output_size)}")
+    log("Ficheros cerrados:")
+    for path in output_files:
+        try:
+            output_size = os.path.getsize(path)
+        except OSError:
+            output_size = writer.data_bytes if path == out_path else 0
+        log(f"  {path}: {human_size(output_size)}")
+    log(f"Duracion total: {human_time(elapsed)} ({elapsed:.1f} s)")
     if stats:
         log("Audio aportado por dispositivo:")
         for (kind, label), seconds in stats.items():
@@ -874,6 +918,8 @@ def _valid_config_type(key: str, value: object) -> bool:
         return value is None or (isinstance(value, (int, float)) and not isinstance(value, bool))
     if key in ("rate", "channels", "chunk_ms", "latency_ms"):
         return isinstance(value, int) and not isinstance(value, bool)
+    if key == "split_seconds":
+        return isinstance(value, int) and not isinstance(value, bool)
     if key == "rescan":
         return isinstance(value, (int, float)) and not isinstance(value, bool)
     if key in ("no_mics", "no_speakers"):
@@ -908,6 +954,7 @@ ejemplos:
   %(prog)s --mix avg                 evita saturacion al sumar muchas fuentes
   %(prog)s --include "USB|Baseus"    solo dispositivos que encajen
   %(prog)s --duration 300            graba 5 minutos
+  %(prog)s --split-seconds 600       cambia de fichero cada 10 minutos
 """
     p = argparse.ArgumentParser(
         prog="stenographer.py",
@@ -918,10 +965,14 @@ ejemplos:
     )
     p.add_argument("-o", "--output", metavar="FICHERO",
                    help="fichero de salida (por defecto: grabacion-AAAAMMDD-HHMMSS.ogg)")
+    p.add_argument("--store-folder", default=None, metavar="CARPETA",
+                   help="carpeta donde guardar las grabaciones (por defecto: directorio actual)")
     p.add_argument("--format", choices=("ogg", "wav"), default=None,
                    help="formato de salida: ogg (Opus comprimido, defecto) o wav")
     p.add_argument("-d", "--duration", type=float, metavar="SEGUNDOS",
                    help="detenerse tras N segundos de grabacion")
+    p.add_argument("--split-seconds", type=int, default=None, metavar="SEGUNDOS",
+                   help="crear un fichero nuevo cada N segundos (por defecto 300; 0 desactiva)")
     p.add_argument("--rate", type=int, default=None, metavar="HZ",
                    help="frecuencia de muestreo (por defecto 48000)")
     p.add_argument("--channels", type=int, default=None, choices=(1, 2),
@@ -974,6 +1025,8 @@ def validate(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         parser.error("--latency-ms debe estar entre 10 y 2000")
     if args.duration is not None and args.duration <= 0:
         parser.error("--duration debe ser mayor que 0")
+    if args.split_seconds < 0:
+        parser.error("--split-seconds no puede ser negativo")
     if args.rescan < 0:
         parser.error("--rescan no puede ser negativo")
     for pattern in (args.include, args.exclude):

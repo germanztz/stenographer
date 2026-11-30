@@ -2,10 +2,12 @@
 # Los argumentos pasados por linea de comandos tienen prioridad.
 output:
   file: null              # Ruta de salida; null crea grabacion-<fecha>.ogg.
+  folder: .                # Carpeta de destino; por defecto, el directorio actual.
   format: ogg              # ogg (Opus comprimido) o wav (PCM sin comprimir).
 
 capture:
   duration: null           # Duracion en segundos; null graba hasta Ctrl+C. Ej.: 300.
+  split_seconds: 300       # Segundos por fichero; 0 desactiva. Ej.: 600 (10 min).
   rate: 48000              # Frecuencia: entre 8000 y 192000 Hz. Ej.: 44100.
   channels: 2              # Canales: 1 (mono) o 2 (estereo).
   chunk_ms: 100             # Bloque de mezcla: 20 a 1000 ms. Ej.: 200.

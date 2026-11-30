@@ -44,9 +44,11 @@ altavoz     *    93    Baseus Bass EH10 NC
 
 ```bash
 ./stenographer.py                        # todo, fichero grabacion-<fecha>.ogg
+./stenographer.py --store-folder ./grabaciones # guardar en otra carpeta
 ./stenographer.py -o reunion.ogg         # nombre de salida
 ./stenographer.py --format wav -o reunion.wav # WAV sin comprimir
 ./stenographer.py --duration 600         # 10 minutos y termina
+./stenographer.py --split-seconds 600   # un fichero nuevo cada 10 minutos
 ./stenographer.py --no-mics              # solo lo que suena por los altavoces
 ./stenographer.py --monitors default     # solo salida por defecto + micrófonos
 ./stenographer.py --mix avg              # si satura al mezclar muchas fuentes
@@ -70,8 +72,10 @@ Bluetooth): el script los detecta y los añade/retira en caliente.
 | Opción | Descripción |
 |---|---|
 | `-o, --output FICHERO` | fichero de salida (por defecto `grabacion-AAAAMMDD-HHMMSS.ogg`) |
+| `--store-folder CARPETA` | carpeta de destino (por defecto, el directorio actual) |
 | `--format {ogg,wav}` | formato de salida (OGG/Opus comprimido por defecto) |
 | `-d, --duration SEG` | parar tras N segundos |
+| `--split-seconds SEG` | crear un fichero cada N segundos (defecto 300; 0 desactiva) |
 | `--rate HZ` | frecuencia de muestreo (defecto 48000) |
 | `--channels {1,2}` | mono o estéreo (defecto 2) |
 | `--mix {auto,sum,avg}` | `auto`: media solo de las fuentes con señal (defecto); `sum`: suma directa; `avg`: media de todas |
@@ -83,8 +87,8 @@ Bluetooth): el script los detecta y los añade/retira en caliente.
 | `--backend {auto,pipewire,pulse}` | servidor de audio |
 | `--list` | listar dispositivos y salir |
 
-Las claves de configuración son `output.file`, `output.format`, las opciones
-de captura (`duration`, `rate`, `channels`, `chunk_ms`, `latency_ms`, `mix`),
+Las claves de configuración son `output.file`, `output.folder`, `output.format`, las opciones
+de captura (`duration`, `split_seconds`, `rate`, `channels`, `chunk_ms`, `latency_ms`, `mix`),
 las opciones de dispositivos (`monitors`, `no_mics`, `no_speakers`, `include`,
 `exclude`, `rescan`) y `backend.type`.
 
@@ -106,6 +110,10 @@ las opciones de dispositivos (`monitors`, `no_mics`, `no_speakers`, `include`,
    aporta silencio, no bloquea la grabación.
 5. Al parar normalmente, ffmpeg finaliza el contenedor OGG. `--format wav`
    genera PCM sin comprimir y actualiza la cabecera durante la grabación.
+6. Cada 300 segundos (configurable con `--split-seconds` o
+   `capture.split_seconds`) cierra el fichero y empieza otro con sufijo
+   `-001`, `-002`, etc. `duration` sigue limitando la duración total; usa
+   `--split-seconds 0` si no quieres particiones.
 
 ## Limitaciones y consejos
 
