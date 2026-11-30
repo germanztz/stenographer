@@ -57,10 +57,22 @@ altavoz     *    93    Baseus Bass EH10 NC
 ./stenographer.py --rescan 2             # buscar cambios cada 2 s
 ```
 
+Al iniciar una grabación, `stenographer.py` inicia `transcriber.py` en segundo
+plano automáticamente. El monitor continúa después de cerrar la grabación para
+transcribir también el último archivo y reutilizarlo en la siguiente sesión;
+sus mensajes quedan en `transcriber.log` dentro de la carpeta vigilada.
+Espera a que el tamaño y la fecha del audio permanezcan estables durante 10
+segundos antes de enviarlo. Convierte el audio a WAV mono de 16 kHz para que
+el endpoint pueda leer grabaciones OGG/Opus. Si ya existe el `.txt` con el
+mismo nombre en la carpeta de destino, omite ese audio. Los errores de API se
+reintentan al cabo de 60 segundos. También puedes iniciarlo manualmente con
+`python3 transcriber.py`.
+
 En el primer arranque se crea `stenographer.yaml` junto al programa con todos
 los valores predeterminados. Puedes editarlo para conservar tus preferencias;
 las opciones escritas en la línea de comandos prevalecen sobre el fichero.
-El YAML está organizado en `output`, `capture`, `devices` y `backend`, con
+El YAML está organizado en `output`, `capture`, `devices`, `backend` y
+`transcription`, con
 comentarios de ayuda, rangos permitidos y ejemplos junto a cada opción.
 
 `Ctrl+C` (o `SIGTERM`) cierra el fichero correctamente. Durante la grabación se
@@ -90,7 +102,16 @@ Bluetooth): el script los detecta y los añade/retira en caliente.
 Las claves de configuración son `output.file`, `output.folder`, `output.format`, las opciones
 de captura (`duration`, `split_seconds`, `rate`, `channels`, `chunk_ms`, `latency_ms`, `mix`),
 las opciones de dispositivos (`monitors`, `no_mics`, `no_speakers`, `include`,
-`exclude`, `rescan`) y `backend.type`.
+`exclude`, `rescan`), `backend.type` y los campos bajo `transcription`.
+
+La configuración de transcripción incluye `transcription.folder` (relativa a
+`output.folder`, salvo que sea absoluta), `transcription.api_endpoint`,
+`transcription.api_key`, `transcription.model`, `transcription.prompt` y
+`transcription.extra_params`. Los parámetros adicionales se escriben como un
+objeto JSON entre comillas, por ejemplo `'{"language": "es"}'`. La clave API
+se envía como `Authorization: Bearer ...` si está configurada. El endpoint debe
+aceptar una solicitud multipart con los campos `file` y `model`, como en el
+ejemplo de API de audio de OpenAI/Ollama.
 
 ## Cómo funciona
 

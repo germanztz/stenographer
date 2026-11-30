@@ -24,3 +24,11 @@ devices:
 
 backend:
   type: auto                # auto, pipewire o pulse.
+
+transcription:
+  folder: transcriptions     # Destino de los .txt; relativo a output.folder o ruta absoluta.
+  api_endpoint: http://localhost:11434/v1/audio/transcriptions
+  api_key: null              # Clave opcional; se envia como Authorization: Bearer.
+  model: lfm3-omni           # Modelo esperado por el endpoint.
+  prompt: null               # Instrucciones opcionales para transcribir.
+  extra_params: '{"language": "es"}' # Campos multipart adicionales en formato JSON.

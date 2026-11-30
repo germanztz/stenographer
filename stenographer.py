@@ -70,6 +70,12 @@ CONFIG_DEFAULTS = {
     "include": None,
     "exclude": None,
     "backend": "auto",
+    "transcription_folder": "transcriptions",
+    "api_endpoint": "http://localhost:11434/v1/audio/transcriptions",
+    "api_key": None,
+    "model": "lfm3-omni",
+    "prompt": None,
+    "extra_params": {"language": "es"},
 }
 CONFIG_TEMPLATE = """# Opciones predeterminadas de stenographer.py.
 # Los argumentos pasados por linea de comandos tienen prioridad.
@@ -97,6 +103,14 @@ devices:
 
 backend:
   type: auto                # auto, pipewire o pulse.
+
+transcription:
+  folder: transcriptions    # Destino de los .txt; relativo a output.folder o ruta absoluta.
+  api_endpoint: http://localhost:11434/v1/audio/transcriptions
+  api_key: null              # Clave opcional; se envia como Authorization: Bearer.
+  model: lfm3-omni           # Modelo esperado por el endpoint.
+  prompt: null               # Instrucciones opcionales para transcribir.
+  extra_params: '{"language": "es"}' # Campos multipart adicionales en formato JSON.
 """
 CONFIG_SECTION_KEYS = {
     "output.file": "output", "output.folder": "store_folder",
@@ -109,8 +123,14 @@ CONFIG_SECTION_KEYS = {
     "devices.no_speakers": "no_speakers", "devices.include": "include",
     "devices.exclude": "exclude", "devices.rescan": "rescan",
     "backend.type": "backend",
+    "transcription.folder": "transcription_folder",
+    "transcription.api_endpoint": "api_endpoint",
+    "transcription.api_key": "api_key",
+    "transcription.model": "model",
+    "transcription.prompt": "prompt",
+    "transcription.extra_params": "extra_params",
 }
-CONFIG_SECTIONS = {"output", "capture", "devices", "backend"}
+CONFIG_SECTIONS = {"output", "capture", "devices", "backend", "transcription"}
 
 
 # --------------------------------------------------------------------------
@@ -613,6 +633,26 @@ def segment_path(path: str, segment: int) -> str:
     return f"{root}-{segment:03d}{extension}"
 
 
+def start_transcriber(watch_folder: str) -> None:
+    """Inicia el monitor en segundo plano; él mismo evita duplicados."""
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "transcriber.py")
+    log_path = os.path.join(watch_folder, "transcriber.log")
+    try:
+        with open(log_path, "a", encoding="utf-8") as log_file:
+            proc = subprocess.Popen(
+                [sys.executable, script, "--watch-folder", watch_folder],
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+            )
+    except OSError as exc:
+        warn(f"no se pudo iniciar transcriber.py: {exc}")
+        return
+    log(f"Monitor de transcripcion iniciado (PID {proc.pid}); registro: {log_path}")
+
+
 def record(backend: Backend, args: argparse.Namespace) -> int:
     all_sources = backend.enumerate()
     chosen = choose_sources(all_sources, args)
@@ -726,6 +766,8 @@ def record(backend: Backend, args: argparse.Namespace) -> int:
         except (OSError, RuntimeError) as exc:
             log(f"No se pudo crear el fichero {out_path}: {exc}")
             return 1
+
+        start_transcriber(os.path.dirname(os.path.abspath(out_path)))
 
         # Pequeno calentamiento: espera a que lleguen los primeros bloques.
         warm_deadline = time.monotonic() + 0.5
@@ -901,6 +943,10 @@ def load_config(parser: argparse.ArgumentParser) -> dict[str, object]:
                     parser.error(f"{CONFIG_NAME}:{line_no}: opción desconocida '{config_key}'")
                 try:
                     value = _parse_config_value(raw)
+                    if dest == "extra_params" and isinstance(value, str):
+                        value = json.loads(value)
+                except json.JSONDecodeError as exc:
+                    parser.error(f"{CONFIG_NAME}:{line_no}: extra_params debe ser un objeto JSON: {exc}")
                 except ValueError as exc:
                     parser.error(f"{CONFIG_NAME}:{line_no}: {exc}")
                 if not _valid_config_type(dest, value):
@@ -912,8 +958,12 @@ def load_config(parser: argparse.ArgumentParser) -> dict[str, object]:
 
 
 def _valid_config_type(key: str, value: object) -> bool:
-    if key in ("output", "include", "exclude"):
+    if key in ("output", "include", "exclude", "api_key", "prompt"):
         return value is None or isinstance(value, str)
+    if key in ("store_folder", "transcription_folder", "api_endpoint", "model"):
+        return isinstance(value, str) and bool(value.strip())
+    if key == "extra_params":
+        return isinstance(value, dict) and all(isinstance(k, str) for k in value)
     if key == "duration":
         return value is None or (isinstance(value, (int, float)) and not isinstance(value, bool))
     if key in ("rate", "channels", "chunk_ms", "latency_ms"):
@@ -930,7 +980,7 @@ def _valid_config_type(key: str, value: object) -> bool:
 def apply_config(args: argparse.Namespace, config: dict[str, object]) -> None:
     """Usa YAML como base y conserva cualquier valor explícito de CLI."""
     for key, default in CONFIG_DEFAULTS.items():
-        cli_value = getattr(args, key)
+        cli_value = getattr(args, key, None)
         value = cli_value if cli_value is not None else config[key]
         if key == "duration" and value is not None:
             value = float(value)
