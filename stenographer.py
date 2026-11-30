@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import array
+import ast
 import json
 import os
 import re
@@ -50,6 +51,60 @@ SAMPLE_BYTES = 2                      # s16le
 # Un pico por debajo de esto (~ -42 dBFS) se considera silencio al repartir ganancia.
 ACTIVE_PEAK = 256
 READ_SIZE = 1 << 16                   # bytes por lectura de cada captura
+CONFIG_NAME = "stenographer.yaml"
+CONFIG_DEFAULTS = {
+    "output": None,
+    "format": "ogg",
+    "duration": None,
+    "rate": 48000,
+    "channels": 2,
+    "chunk_ms": 100,
+    "latency_ms": 100,
+    "mix": "auto",
+    "rescan": 5.0,
+    "monitors": "all",
+    "no_mics": False,
+    "no_speakers": False,
+    "include": None,
+    "exclude": None,
+    "backend": "auto",
+}
+CONFIG_TEMPLATE = """# Opciones predeterminadas de stenographer.py.
+# Los argumentos pasados por linea de comandos tienen prioridad.
+output:
+  file: null              # Ruta de salida; null crea grabacion-<fecha>.ogg.
+  format: ogg              # ogg (Opus comprimido) o wav (PCM sin comprimir).
+
+capture:
+  duration: null           # Duracion en segundos; null graba hasta Ctrl+C. Ej.: 300.
+  rate: 48000              # Frecuencia: entre 8000 y 192000 Hz. Ej.: 44100.
+  channels: 2              # Canales: 1 (mono) o 2 (estereo).
+  chunk_ms: 100             # Bloque de mezcla: 20 a 1000 ms. Ej.: 200.
+  latency_ms: 100           # Latencia de captura: 10 a 2000 ms. Ej.: 250.
+  mix: auto                 # auto, sum o avg; auto evita saturacion al mezclar.
+
+devices:
+  monitors: all             # all, default o none: todas, salida predeterminada o ninguna.
+  no_mics: false            # true desactiva microfonos; false los incluye.
+  no_speakers: false        # true desactiva salidas; false las incluye.
+  include: null             # Regex para incluir dispositivos. Ej.: 'USB|Baseus'.
+  exclude: null             # Regex para excluir dispositivos. Ej.: 'HDMI'.
+  rescan: 5.0               # Rebuscar dispositivos cada N segundos; 0 desactiva.
+
+backend:
+  type: auto                # auto, pipewire o pulse.
+"""
+CONFIG_SECTION_KEYS = {
+    "output.file": "output", "output.format": "format",
+    "capture.duration": "duration", "capture.rate": "rate",
+    "capture.channels": "channels", "capture.chunk_ms": "chunk_ms",
+    "capture.latency_ms": "latency_ms", "capture.mix": "mix",
+    "devices.monitors": "monitors", "devices.no_mics": "no_mics",
+    "devices.no_speakers": "no_speakers", "devices.include": "include",
+    "devices.exclude": "exclude", "devices.rescan": "rescan",
+    "backend.type": "backend",
+}
+CONFIG_SECTIONS = {"output", "capture", "devices", "backend"}
 
 
 # --------------------------------------------------------------------------
@@ -749,6 +804,99 @@ def record(backend: Backend, args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
+def _parse_config_value(raw: str) -> object:
+    value = raw.strip()
+    if not value or value in ("null", "~"):
+        return None
+    if value.lower() in ("true", "false"):
+        return value.lower() == "true"
+    if value[0:1] in ("'", '"'):
+        try:
+            return ast.literal_eval(value)
+        except (SyntaxError, ValueError) as exc:
+            raise ValueError(f"cadena YAML no válida: {value}") from exc
+    try:
+        return float(value) if any(c in value for c in ".eE") else int(value)
+    except ValueError:
+        return value
+
+
+def load_config(parser: argparse.ArgumentParser) -> dict[str, object]:
+    """Crea y carga la configuración YAML por secciones junto al programa."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), CONFIG_NAME)
+    try:
+        with open(path, "x", encoding="utf-8") as f:
+            f.write(CONFIG_TEMPLATE)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        parser.error(f"no se pudo crear {path}: {exc}")
+
+    config = dict(CONFIG_DEFAULTS)
+    section: str | None = None
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line_no, line in enumerate(f, 1):
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if ":" not in stripped:
+                    parser.error(f"{CONFIG_NAME}:{line_no}: se esperaba 'clave: valor'")
+                key, raw = stripped.split(":", 1)
+                key = key.strip()
+                raw = raw.split(" #", 1)[0].strip()
+                if not raw and not line[0].isspace():
+                    if key not in CONFIG_SECTIONS:
+                        parser.error(f"{CONFIG_NAME}:{line_no}: sección desconocida '{key}'")
+                    section = key
+                    continue
+                config_key = f"{section}.{key}" if line[0].isspace() and section else key
+                # Acepta también las claves planas de versiones anteriores.
+                dest = CONFIG_SECTION_KEYS.get(config_key, config_key)
+                if dest not in CONFIG_DEFAULTS:
+                    parser.error(f"{CONFIG_NAME}:{line_no}: opción desconocida '{config_key}'")
+                try:
+                    value = _parse_config_value(raw)
+                except ValueError as exc:
+                    parser.error(f"{CONFIG_NAME}:{line_no}: {exc}")
+                if not _valid_config_type(dest, value):
+                    parser.error(f"{CONFIG_NAME}:{line_no}: valor no válido para '{config_key}'")
+                config[dest] = value
+    except OSError as exc:
+        parser.error(f"no se pudo leer {path}: {exc}")
+    return config
+
+
+def _valid_config_type(key: str, value: object) -> bool:
+    if key in ("output", "include", "exclude"):
+        return value is None or isinstance(value, str)
+    if key == "duration":
+        return value is None or (isinstance(value, (int, float)) and not isinstance(value, bool))
+    if key in ("rate", "channels", "chunk_ms", "latency_ms"):
+        return isinstance(value, int) and not isinstance(value, bool)
+    if key == "rescan":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if key in ("no_mics", "no_speakers"):
+        return isinstance(value, bool)
+    return isinstance(value, str)
+
+
+def apply_config(args: argparse.Namespace, config: dict[str, object]) -> None:
+    """Usa YAML como base y conserva cualquier valor explícito de CLI."""
+    for key, default in CONFIG_DEFAULTS.items():
+        cli_value = getattr(args, key)
+        value = cli_value if cli_value is not None else config[key]
+        if key == "duration" and value is not None:
+            value = float(value)
+        if key == "rescan":
+            value = float(value)
+        # La plantilla conserva estos valores en YAML; restaura defaults
+        # tipados si una clave anulable se deja en null.
+        if key == "output" and value is None:
+            value = default
+        setattr(args, key, value)
+
+
 def build_parser() -> argparse.ArgumentParser:
     epilog = """\
 ejemplos:
@@ -770,35 +918,35 @@ ejemplos:
     )
     p.add_argument("-o", "--output", metavar="FICHERO",
                    help="fichero de salida (por defecto: grabacion-AAAAMMDD-HHMMSS.ogg)")
-    p.add_argument("--format", choices=("ogg", "wav"), default="ogg",
+    p.add_argument("--format", choices=("ogg", "wav"), default=None,
                    help="formato de salida: ogg (Opus comprimido, defecto) o wav")
     p.add_argument("-d", "--duration", type=float, metavar="SEGUNDOS",
                    help="detenerse tras N segundos de grabacion")
-    p.add_argument("--rate", type=int, default=48000, metavar="HZ",
+    p.add_argument("--rate", type=int, default=None, metavar="HZ",
                    help="frecuencia de muestreo (por defecto 48000)")
-    p.add_argument("--channels", type=int, default=2, choices=(1, 2),
+    p.add_argument("--channels", type=int, default=None, choices=(1, 2),
                    help="1 = mono, 2 = estereo (por defecto 2)")
-    p.add_argument("--chunk-ms", type=int, default=100, metavar="MS",
+    p.add_argument("--chunk-ms", type=int, default=None, metavar="MS",
                    help="tamano de bloque de mezcla (por defecto 100)")
-    p.add_argument("--latency-ms", type=int, default=100, metavar="MS",
+    p.add_argument("--latency-ms", type=int, default=None, metavar="MS",
                    help="latencia pedida a cada captura (por defecto 100)")
-    p.add_argument("--mix", choices=("auto", "sum", "avg"), default="auto",
+    p.add_argument("--mix", choices=("auto", "sum", "avg"), default=None,
                    help="auto: media solo de las fuentes con senal (defecto); "
                         "sum: suma directa; avg: media de todas")
-    p.add_argument("--rescan", type=float, default=5.0, metavar="SEGUNDOS",
+    p.add_argument("--rescan", type=float, default=None, metavar="SEGUNDOS",
                    help="cada cuanto buscar dispositivos nuevos/desconectados "
                         "(0 = no reescanear; por defecto 5)")
-    p.add_argument("--monitors", choices=("all", "default", "none"), default="all",
+    p.add_argument("--monitors", choices=("all", "default", "none"), default=None,
                    help="que salidas capturar: all (defecto), default o none")
-    p.add_argument("--no-mics", action="store_true",
+    p.add_argument("--no-mics", action="store_true", default=None,
                    help="no capturar microfonos")
-    p.add_argument("--no-speakers", action="store_true",
+    p.add_argument("--no-speakers", action="store_true", default=None,
                    help="no capturar altavoces/salidas")
     p.add_argument("--include", metavar="REGEX",
                    help="solo dispositivos cuyo nombre/descripcion encaje")
     p.add_argument("--exclude", metavar="REGEX",
                    help="excluir dispositivos cuyo nombre/descripcion encaje")
-    p.add_argument("--backend", choices=("auto", "pipewire", "pulse"), default="auto",
+    p.add_argument("--backend", choices=("auto", "pipewire", "pulse"), default=None,
                    help="servidor de audio a usar (por defecto: autodetectar)")
     p.add_argument("--list", action="store_true",
                    help="listar dispositivos y salir")
@@ -808,6 +956,16 @@ ejemplos:
 
 
 def validate(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.format not in ("ogg", "wav"):
+        parser.error("format debe ser 'ogg' o 'wav'")
+    if args.channels not in (1, 2):
+        parser.error("channels debe ser 1 o 2")
+    if args.mix not in ("auto", "sum", "avg"):
+        parser.error("mix debe ser 'auto', 'sum' o 'avg'")
+    if args.monitors not in ("all", "default", "none"):
+        parser.error("monitors debe ser 'all', 'default' o 'none'")
+    if args.backend not in ("auto", "pipewire", "pulse"):
+        parser.error("backend debe ser 'auto', 'pipewire' o 'pulse'")
     if not 8000 <= args.rate <= 192000:
         parser.error("--rate debe estar entre 8000 y 192000")
     if not 20 <= args.chunk_ms <= 1000:
@@ -829,6 +987,7 @@ def validate(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    apply_config(args, load_config(parser))
     validate(parser, args)
 
     backend = make_backend(args.backend)

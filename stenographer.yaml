@@ -1,0 +1,24 @@
+# Opciones predeterminadas de stenographer.py.
+# Los argumentos pasados por linea de comandos tienen prioridad.
+output:
+  file: null              # Ruta de salida; null crea grabacion-<fecha>.ogg.
+  format: ogg              # ogg (Opus comprimido) o wav (PCM sin comprimir).
+
+capture:
+  duration: null           # Duracion en segundos; null graba hasta Ctrl+C. Ej.: 300.
+  rate: 48000              # Frecuencia: entre 8000 y 192000 Hz. Ej.: 44100.
+  channels: 2              # Canales: 1 (mono) o 2 (estereo).
+  chunk_ms: 100             # Bloque de mezcla: 20 a 1000 ms. Ej.: 200.
+  latency_ms: 100           # Latencia de captura: 10 a 2000 ms. Ej.: 250.
+  mix: auto                 # auto, sum o avg; auto evita saturacion al mezclar.
+
+devices:
+  monitors: all             # all, default o none: todas, salida predeterminada o ninguna.
+  no_mics: false            # true desactiva microfonos; false los incluye.
+  no_speakers: false        # true desactiva salidas; false las incluye.
+  include: null             # Regex para incluir dispositivos. Ej.: 'USB|Baseus'.
+  exclude: null             # Regex para excluir dispositivos. Ej.: 'HDMI'.
+  rescan: 5.0               # Rebuscar dispositivos cada N segundos; 0 desactiva.
+
+backend:
+  type: auto                # auto, pipewire o pulse.

@@ -55,6 +55,12 @@ altavoz     *    93    Baseus Bass EH10 NC
 ./stenographer.py --rescan 2             # buscar cambios cada 2 s
 ```
 
+En el primer arranque se crea `stenographer.yaml` junto al programa con todos
+los valores predeterminados. Puedes editarlo para conservar tus preferencias;
+las opciones escritas en la línea de comandos prevalecen sobre el fichero.
+El YAML está organizado en `output`, `capture`, `devices` y `backend`, con
+comentarios de ayuda, rangos permitidos y ejemplos junto a cada opción.
+
 `Ctrl+C` (o `SIGTERM`) cierra el fichero correctamente. Durante la grabación se
 pueden conectar/desconectar dispositivos (por ejemplo unos auriculares
 Bluetooth): el script los detecta y los añade/retira en caliente.
@@ -76,6 +82,11 @@ Bluetooth): el script los detecta y los añade/retira en caliente.
 | `--chunk-ms MS`, `--latency-ms MS` | tamaño de bloque de mezcla y latencia pedida |
 | `--backend {auto,pipewire,pulse}` | servidor de audio |
 | `--list` | listar dispositivos y salir |
+
+Las claves de configuración son `output.file`, `output.format`, las opciones
+de captura (`duration`, `rate`, `channels`, `chunk_ms`, `latency_ms`, `mix`),
+las opciones de dispositivos (`monitors`, `no_mics`, `no_speakers`, `include`,
+`exclude`, `rescan`) y `backend.type`.
 
 ## Cómo funciona
 
