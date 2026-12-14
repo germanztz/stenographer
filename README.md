@@ -84,7 +84,7 @@ Bluetooth): el script los detecta y los añade/retira en caliente.
 | Opción | Descripción |
 |---|---|
 | `-o, --output FICHERO` | fichero de salida (por defecto `grabacion-AAAAMMDD-HHMMSS.ogg`) |
-| `--store-folder CARPETA` | carpeta de destino (por defecto, el directorio actual) |
+| `--store-folder CARPETA` | carpeta de destino (por defecto, `reccordings`) |
 | `--format {ogg,wav}` | formato de salida (OGG/Opus comprimido por defecto) |
 | `-d, --duration SEG` | parar tras N segundos |
 | `--split-seconds SEG` | crear un fichero cada N segundos (defecto 300; 0 desactiva) |
@@ -99,13 +99,13 @@ Bluetooth): el script los detecta y los añade/retira en caliente.
 | `--backend {auto,pipewire,pulse}` | servidor de audio |
 | `--list` | listar dispositivos y salir |
 
-Las claves de configuración son `output.file`, `output.folder`, `output.format`, las opciones
-de captura (`duration`, `split_seconds`, `rate`, `channels`, `chunk_ms`, `latency_ms`, `mix`),
+Las claves de configuración son `output.file`, `output.format`, las opciones
+de captura (`folder`, `duration`, `split_seconds`, `rate`, `channels`, `chunk_ms`, `latency_ms`, `mix`),
 las opciones de dispositivos (`monitors`, `no_mics`, `no_speakers`, `include`,
 `exclude`, `rescan`), `backend.type` y los campos bajo `transcription`.
 
 La configuración de transcripción incluye `transcription.folder` (relativa a
-`output.folder`, salvo que sea absoluta), `transcription.api_endpoint`,
+`capture.folder`, salvo que sea absoluta), `transcription.api_endpoint`,
 `transcription.api_key`, `transcription.model`, `transcription.prompt` y
 `transcription.extra_params`. Los parámetros adicionales se escriben como un
 objeto JSON entre comillas, por ejemplo `'{"language": "es"}'`. La clave API

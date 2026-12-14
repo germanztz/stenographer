@@ -54,7 +54,7 @@ READ_SIZE = 1 << 16                   # bytes por lectura de cada captura
 CONFIG_NAME = "stenographer.yaml"
 CONFIG_DEFAULTS = {
     "output": None,
-    "store_folder": ".",
+    "store_folder": "reccordings",
     "format": "ogg",
     "duration": None,
     "split_seconds": 300,
@@ -81,10 +81,10 @@ CONFIG_TEMPLATE = """# Opciones predeterminadas de stenographer.py.
 # Los argumentos pasados por linea de comandos tienen prioridad.
 output:
   file: null              # Ruta de salida; null crea grabacion-<fecha>.ogg.
-  folder: .                # Carpeta de destino; por defecto, el directorio actual.
   format: ogg              # ogg (Opus comprimido) o wav (PCM sin comprimir).
 
 capture:
+  folder: reccordings       # Carpeta de destino de las grabaciones.
   duration: null           # Duracion en segundos; null graba hasta Ctrl+C. Ej.: 300.
   split_seconds: 300       # Segundos por fichero; 0 desactiva. Ej.: 600 (10 min).
   rate: 48000              # Frecuencia: entre 8000 y 192000 Hz. Ej.: 44100.
@@ -115,6 +115,7 @@ transcription:
 CONFIG_SECTION_KEYS = {
     "output.file": "output", "output.folder": "store_folder",
     "output.format": "format",
+    "capture.folder": "store_folder",
     "capture.duration": "duration", "capture.rate": "rate",
     "capture.split_seconds": "split_seconds",
     "capture.channels": "channels", "capture.chunk_ms": "chunk_ms",
@@ -1016,7 +1017,7 @@ ejemplos:
     p.add_argument("-o", "--output", metavar="FICHERO",
                    help="fichero de salida (por defecto: grabacion-AAAAMMDD-HHMMSS.ogg)")
     p.add_argument("--store-folder", default=None, metavar="CARPETA",
-                   help="carpeta donde guardar las grabaciones (por defecto: directorio actual)")
+                   help="carpeta donde guardar las grabaciones (por defecto: reccordings)")
     p.add_argument("--format", choices=("ogg", "wav"), default=None,
                    help="formato de salida: ogg (Opus comprimido, defecto) o wav")
     p.add_argument("-d", "--duration", type=float, metavar="SEGUNDOS",
