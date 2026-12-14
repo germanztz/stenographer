@@ -252,7 +252,6 @@ def transcribe_file(audio_path: str, transcription_folder: str,
     try:
         response_body = request_transcription(audio_path, config)
     except SilentAudioError:
-        log(f"Sin voz detectable en {audio_path}; se omite la transcripción")
         if not audio_unchanged(audio_path, stable_stat):
             log(f"El audio {audio_path} cambió durante la transcripción; se volverá a esperar a que cierre")
             return "changed"
@@ -272,7 +271,6 @@ def transcribe_file(audio_path: str, transcription_folder: str,
         return "changed"
 
     if not has_words(transcript):
-        log(f"Transcripción vacía en {audio_path}; se omite")
         return "empty"
 
     os.makedirs(transcription_folder, exist_ok=True)
@@ -372,12 +370,13 @@ def main() -> int:
                 result = transcribe_file(audio_path, transcription_folder, config, info)
                 if result in ("saved", "silent", "empty"):
                     if result == "saved":
+                        text_path = daily_text_path(transcription_folder, info.st_mtime)
                         processed.add(audio_path)
                         save_processed(transcription_folder, processed)
-                        log(f"Transcripción guardada: "
-                            f"{daily_text_path(transcription_folder, info.st_mtime)}")
+                        log(f"Audio transcrito: {audio_path} -> {text_path}")
                     else:
-                        reason = "falta de voz" if result == "silent" else "transcripción vacía"
+                        reason = ("no se detectó voz" if result == "silent"
+                                  else "transcripción vacía")
                         deleted = False
                         if config["delete_silent_audio"]:
                             deletion = delete_audio(audio_path, info)
@@ -389,11 +388,11 @@ def main() -> int:
                         if deleted:
                             processed.discard(audio_path)
                             save_processed(transcription_folder, processed)
-                            log(f"Audio eliminado por {reason}: {audio_path}")
+                            log(f"Audio eliminado ({reason}): {audio_path}")
                         else:
                             processed.add(audio_path)
                             save_processed(transcription_folder, processed)
-                            log(f"Audio omitido por {reason}: {audio_path}")
+                            log(f"Audio omitido ({reason}): {audio_path}")
                     observed.pop(audio_path, None)
                     retry_at.pop(audio_path, None)
             except Exception as exc:
