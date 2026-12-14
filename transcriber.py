@@ -23,6 +23,7 @@ POLL_SECONDS = 2
 STABLE_SECONDS = 10
 RETRY_SECONDS = 60
 AUDIO_EXTENSIONS = {".ogg": "audio/ogg", ".wav": "audio/wav"}
+STATE_NAME = ".transcribed.json"
 
 
 def log(message: str) -> None:
@@ -122,16 +123,55 @@ def request_transcription(audio_path: str, config: dict[str, object]) -> bytes:
             pass
 
 
-def transcribe_file(audio_path: str, text_path: str, config: dict[str, object],
+def daily_text_path(transcription_folder: str, timestamp: float) -> str:
+    date = time.strftime("%Y%m%d", time.localtime(timestamp))
+    return os.path.join(transcription_folder, f"transcription-{date}.txt")
+
+
+def transcript_line(timestamp: float, transcript: str) -> str:
+    stamp = time.strftime("%d/%m/%Y %H:%M", time.localtime(timestamp))
+    text = " ".join(transcript.split())
+    return f"[{stamp}] {text}\n"
+
+
+def load_processed(folder: str) -> set[str]:
+    path = os.path.join(folder, STATE_NAME)
+    try:
+        with open(path, encoding="utf-8") as state_file:
+            data = json.load(state_file)
+    except (OSError, json.JSONDecodeError):
+        return set()
+    if not isinstance(data, list):
+        return set()
+    return {item for item in data if isinstance(item, str)}
+
+
+def save_processed(folder: str, processed: set[str]) -> None:
+    path = os.path.join(folder, STATE_NAME)
+    temp_path = None
+    try:
+        os.makedirs(folder, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=folder,
+                                         prefix=".transcriber-", suffix=".tmp",
+                                         delete=False) as temp:
+            temp_path = temp.name
+            json.dump(sorted(processed), temp, ensure_ascii=False)
+        os.replace(temp_path, path)
+        temp_path = None
+    except OSError as exc:
+        log(f"No se pudo guardar el estado de transcripciones: {exc}")
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.unlink(temp_path)
+
+
+def transcribe_file(audio_path: str, transcription_folder: str,
+                    config: dict[str, object],
                     stable_stat: os.stat_result) -> bool:
-    """Envía un archivo por multipart y guarda la transcripción atómicamente.
+    """Envía un archivo por multipart y añade la transcripción al fichero diario.
 
-    Devuelve False si el .txt ya existe o el audio cambió mientras se procesaba.
+    Devuelve False si el audio cambió mientras se procesaba.
     """
-    if os.path.exists(text_path):
-        log(f"Se omite {audio_path}: ya existe {text_path}")
-        return False
-
     response_body = request_transcription(audio_path, config)
 
     try:
@@ -148,31 +188,13 @@ def transcribe_file(audio_path: str, text_path: str, config: dict[str, object],
             stable_stat.st_size, stable_stat.st_mtime_ns):
         log(f"El audio {audio_path} cambió durante la transcripción; se volverá a esperar a que cierre")
         return False
-    if os.path.exists(text_path):
-        log(f"Se omite guardar {text_path}: ya existe")
-        return False
 
-    os.makedirs(os.path.dirname(text_path), exist_ok=True)
-    temp_path = None
-    try:
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="",
-                                         dir=os.path.dirname(text_path),
-                                         prefix=".transcriber-", suffix=".tmp",
-                                         delete=False) as temp:
-            temp_path = temp.name
-            temp.write(transcript)
-            if not transcript.endswith("\n"):
-                temp.write("\n")
-        # No reemplazar una transcripción creada por otro proceso.
-        try:
-            os.link(temp_path, text_path)
-        except FileExistsError:
-            log(f"Se omite guardar {text_path}: ya existe")
-            return False
-        return True
-    finally:
-        if temp_path and os.path.exists(temp_path):
-            os.unlink(temp_path)
+    os.makedirs(transcription_folder, exist_ok=True)
+    text_path = daily_text_path(transcription_folder, stable_stat.st_mtime)
+    line = transcript_line(stable_stat.st_mtime, transcript)
+    with open(text_path, "a", encoding="utf-8", newline="") as text_file:
+        text_file.write(line)
+    return True
 
 
 def main() -> int:
@@ -185,10 +207,8 @@ def main() -> int:
     config = load_config(parser)
     store_folder = os.path.abspath(os.path.expanduser(str(config["store_folder"])))
     watch_folder = os.path.abspath(os.path.expanduser(args.watch_folder or store_folder))
-    transcription_folder = os.path.expanduser(str(config["transcription_folder"]))
-    if not os.path.isabs(transcription_folder):
-        transcription_folder = os.path.join(store_folder, transcription_folder)
-    transcription_folder = os.path.abspath(transcription_folder)
+    transcription_folder = os.path.abspath(
+        os.path.expanduser(str(config["transcription_folder"])))
     try:
         os.makedirs(transcription_folder, exist_ok=True)
     except OSError as exc:
@@ -208,6 +228,7 @@ def main() -> int:
     log(f"Transcripciones en {transcription_folder}")
     log(f"Endpoint: {config['api_endpoint']}; estabilidad requerida: {STABLE_SECONDS} s")
 
+    processed = load_processed(transcription_folder)
     observed: dict[str, tuple[int, int, float]] = {}
     retry_at: dict[str, float] = {}
     stopping = {"flag": False}
@@ -232,15 +253,18 @@ def main() -> int:
             if extension not in AUDIO_EXTENSIONS or not entry.is_file(follow_symlinks=False):
                 continue
             audio_path = entry.path
-            text_path = os.path.join(transcription_folder,
-                                     os.path.splitext(entry.name)[0] + ".txt")
-            if os.path.exists(text_path):
+            if audio_path in processed:
                 observed.pop(audio_path, None)
                 retry_at.pop(audio_path, None)
                 continue
             try:
                 info = entry.stat(follow_symlinks=False)
             except OSError:
+                continue
+            if info.st_size == 0:
+                observed.pop(audio_path, None)
+                retry_at.pop(audio_path, None)
+                current_files.add(audio_path)
                 continue
             current_files.add(audio_path)
             previous = observed.get(audio_path)
@@ -251,8 +275,11 @@ def main() -> int:
             if now - previous[2] < STABLE_SECONDS or now < retry_at.get(audio_path, 0):
                 continue
             try:
-                if transcribe_file(audio_path, text_path, config, info):
-                    log(f"Transcripción guardada: {text_path}")
+                if transcribe_file(audio_path, transcription_folder, config, info):
+                    processed.add(audio_path)
+                    save_processed(transcription_folder, processed)
+                    log(f"Transcripción guardada: "
+                        f"{daily_text_path(transcription_folder, info.st_mtime)}")
                     observed.pop(audio_path, None)
                     retry_at.pop(audio_path, None)
             except Exception as exc:

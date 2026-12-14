@@ -63,8 +63,10 @@ transcribir también el último archivo y reutilizarlo en la siguiente sesión;
 sus mensajes quedan en `transcriber.log` dentro de la carpeta vigilada.
 Espera a que el tamaño y la fecha del audio permanezcan estables durante 10
 segundos antes de enviarlo. Convierte el audio a WAV mono de 16 kHz para que
-el endpoint pueda leer grabaciones OGG/Opus. Si ya existe el `.txt` con el
-mismo nombre en la carpeta de destino, omite ese audio. Los errores de API se
+el endpoint pueda leer grabaciones OGG/Opus. Las transcripciones se agrupan en
+un fichero diario `transcription-AAAAMMDD.txt`, añadiendo una línea por audio con
+el formato `[dd/mm/yyyy hh:mm] texto de transcripción`. Los audios ya procesados
+se registran para no repetirlos. Los errores de API se
 reintentan al cabo de 60 segundos. También puedes iniciarlo manualmente con
 `python3 transcriber.py`.
 
@@ -104,8 +106,8 @@ de captura (`folder`, `duration`, `split_seconds`, `rate`, `channels`, `chunk_ms
 las opciones de dispositivos (`monitors`, `no_mics`, `no_speakers`, `include`,
 `exclude`, `rescan`), `backend.type` y los campos bajo `transcription`.
 
-La configuración de transcripción incluye `transcription.folder` (relativa a
-`capture.folder`, salvo que sea absoluta), `transcription.api_endpoint`,
+La configuración de transcripción incluye `transcription.folder` (relativa al
+directorio de ejecución, salvo que sea absoluta), `transcription.api_endpoint`,
 `transcription.api_key`, `transcription.model`, `transcription.prompt` y
 `transcription.extra_params`. Los parámetros adicionales se escriben como un
 objeto JSON entre comillas, por ejemplo `'{"language": "es"}'`. La clave API
@@ -132,8 +134,9 @@ ejemplo de API de audio de OpenAI/Ollama.
 5. Al parar normalmente, ffmpeg finaliza el contenedor OGG. `--format wav`
    genera PCM sin comprimir y actualiza la cabecera durante la grabación.
 6. Cada 300 segundos (configurable con `--split-seconds` o
-   `capture.split_seconds`) cierra el fichero y empieza otro con sufijo
-   `-001`, `-002`, etc. `duration` sigue limitando la duración total; usa
+   `capture.split_seconds`) cierra el fichero y empieza otro con un nombre
+   basado en la nueva marca de tiempo (`grabacion-AAAAMMDD-HHMMSS.ogg`).
+   `duration` sigue limitando la duración total; usa
    `--split-seconds 0` si no quieres particiones.
 
 ## Limitaciones y consejos

@@ -5,11 +5,11 @@ output:
   format: ogg              # ogg (Opus comprimido) o wav (PCM sin comprimir).
 
 capture:
-  folder: reccordings       # Carpeta de destino de las grabaciones.
+  folder: reccordings       # Carpeta de grabaciones; relativa al directorio actual o ruta absoluta.
   duration: null           # Duracion en segundos; null graba hasta Ctrl+C. Ej.: 300.
-  split_seconds: 300       # Segundos por fichero; 0 desactiva. Ej.: 600 (10 min).
+  split_seconds: 60       # Segundos por fichero; 0 desactiva. Ej.: 600 (10 min).
   rate: 48000              # Frecuencia: entre 8000 y 192000 Hz. Ej.: 44100.
-  channels: 2              # Canales: 1 (mono) o 2 (estereo).
+  channels: 1              # Canales: 1 (mono) o 2 (estereo).
   chunk_ms: 100             # Bloque de mezcla: 20 a 1000 ms. Ej.: 200.
   latency_ms: 100           # Latencia de captura: 10 a 2000 ms. Ej.: 250.
   mix: auto                 # auto, sum o avg; auto evita saturacion al mezclar.
@@ -26,7 +26,7 @@ backend:
   type: auto                # auto, pipewire o pulse.
 
 transcription:
-  folder: transcriptions     # Destino de los .txt; relativo a output.folder o ruta absoluta.
+  folder: transcriptions     # Destino de transcription-AAAAMMDD.txt; relativo al directorio actual o ruta absoluta.
   api_endpoint: http://localhost:11434/v1/audio/transcriptions
   api_key: null              # Clave opcional; se envia como Authorization: Bearer.
   model: lfm3-omni           # Modelo esperado por el endpoint.

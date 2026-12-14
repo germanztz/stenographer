@@ -84,7 +84,7 @@ output:
   format: ogg              # ogg (Opus comprimido) o wav (PCM sin comprimir).
 
 capture:
-  folder: reccordings       # Carpeta de destino de las grabaciones.
+  folder: reccordings       # Carpeta de grabaciones; relativa al directorio actual o ruta absoluta.
   duration: null           # Duracion en segundos; null graba hasta Ctrl+C. Ej.: 300.
   split_seconds: 300       # Segundos por fichero; 0 desactiva. Ej.: 600 (10 min).
   rate: 48000              # Frecuencia: entre 8000 y 192000 Hz. Ej.: 44100.
@@ -105,7 +105,7 @@ backend:
   type: auto                # auto, pipewire o pulse.
 
 transcription:
-  folder: transcriptions    # Destino de los .txt; relativo a output.folder o ruta absoluta.
+  folder: transcriptions    # Destino de transcription-AAAAMMDD.txt; relativo al directorio actual o ruta absoluta.
   api_endpoint: http://localhost:11434/v1/audio/transcriptions
   api_key: null              # Clave opcional; se envia como Authorization: Bearer.
   model: lfm3-omni           # Modelo esperado por el endpoint.
@@ -628,10 +628,19 @@ def mix_chunks(chunks: list[bytes], mode: str) -> bytes:
     return array.array("h", acc).tobytes()
 
 
-def segment_path(path: str, segment: int) -> str:
-    """Devuelve el nombre de una partición posterior al primer fichero."""
-    root, extension = os.path.splitext(path)
-    return f"{root}-{segment:03d}{extension}"
+def segment_path(path: str) -> str:
+    """Devuelve la ruta con marca de tiempo de una partición posterior."""
+    directory, filename = os.path.split(path)
+    stem, extension = os.path.splitext(filename)
+    prefix = re.sub(r"-\d{8}-\d{6}(?:-\d+)?$", "", stem) or "grabacion"
+    stamp = time.time()
+    while True:
+        stamp_text = time.strftime("%Y%m%d-%H%M%S", time.localtime(stamp))
+        name = f"{prefix}-{stamp_text}{extension}"
+        candidate = os.path.join(directory, name) if directory else name
+        if not os.path.exists(candidate):
+            return candidate
+        stamp += 1
 
 
 def start_transcriber(watch_folder: str) -> None:
@@ -703,7 +712,6 @@ def record(backend: Backend, args: argparse.Namespace) -> int:
     writer: WavWriter | OggOpusWriter | None = None
     written = 0                       # muestras por canal escritas
     segment_written = 0
-    segment_index = 0
     split_samples = args.split_seconds * rate if args.split_seconds else None
     started = time.monotonic()
     last_status = started
@@ -835,8 +843,7 @@ def record(backend: Backend, args: argparse.Namespace) -> int:
             if split_samples is not None and segment_written >= split_samples:
                 writer.close()
                 writer = None
-                segment_index += 1
-                out_path = segment_path(base_path, segment_index)
+                out_path = segment_path(base_path)
                 try:
                     writer = (OggOpusWriter(out_path, rate, channels)
                               if args.format == "ogg" else WavWriter(out_path, rate, channels))
