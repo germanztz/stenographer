@@ -43,7 +43,7 @@ altavoz     *    93    Baseus Bass EH10 NC
 ## Uso
 
 ```bash
-./stenographer.py                        # todo, fichero grabacion-<fecha>.ogg
+./stenographer.py                        # todo, fichero <fecha>.ogg
 ./stenographer.py --store-folder ./grabaciones # guardar en otra carpeta
 ./stenographer.py -o reunion.ogg         # nombre de salida
 ./stenographer.py --format wav -o reunion.wav # WAV sin comprimir
@@ -63,10 +63,18 @@ transcribir también el último archivo y reutilizarlo en la siguiente sesión;
 sus mensajes quedan en `transcriber.log` dentro de la carpeta vigilada.
 Espera a que el tamaño y la fecha del audio permanezcan estables durante 10
 segundos antes de enviarlo. Convierte el audio a WAV mono de 16 kHz para que
-el endpoint pueda leer grabaciones OGG/Opus. Las transcripciones se agrupan en
-un fichero diario `transcription-AAAAMMDD.txt`, añadiendo una línea por audio con
-el formato `[dd/mm/yyyy hh:mm] texto de transcripción`. Los audios ya procesados
-se registran para no repetirlos. Los errores de API se
+el endpoint pueda leer grabaciones OGG/Opus. Antes de enviarlo aplica un
+filtro paso banda de 80 a 7600 Hz para atenuar ruido grave y agudo fuera de la
+voz humana. Las transcripciones se agrupan en
+un fichero diario `AAAAMMDD.txt`, añadiendo una línea por audio con
+el formato `[AAAAMMDD-HHMMSS.ogg] texto de transcripción`. Los audios ya procesados
+se registran para no repetirlos. Los que no tienen suficiente voz (por defecto,
+menos de 0,5 s por encima de -40 dBFS) o cuya transcripción no contiene ninguna
+palabra se omiten para evitar alucinaciones del modelo sobre silencio o ruido de
+fondo. Con `transcription.delete_silent_audio: true` (valor predeterminado) esos
+audios se eliminan; si se pone en `false`, se conservan. Se ajusta con
+`transcription.silence_db`, `transcription.min_speech_seconds` y
+`transcription.delete_silent_audio`. Los errores de API se
 reintentan al cabo de 60 segundos. También puedes iniciarlo manualmente con
 `python3 transcriber.py`.
 
@@ -85,7 +93,7 @@ Bluetooth): el script los detecta y los añade/retira en caliente.
 
 | Opción | Descripción |
 |---|---|
-| `-o, --output FICHERO` | fichero de salida (por defecto `grabacion-AAAAMMDD-HHMMSS.ogg`) |
+| `-o, --output FICHERO` | fichero de salida (por defecto `AAAAMMDD-HHMMSS.ogg`) |
 | `--store-folder CARPETA` | carpeta de destino (por defecto, `reccordings`) |
 | `--format {ogg,wav}` | formato de salida (OGG/Opus comprimido por defecto) |
 | `-d, --duration SEG` | parar tras N segundos |
@@ -108,8 +116,10 @@ las opciones de dispositivos (`monitors`, `no_mics`, `no_speakers`, `include`,
 
 La configuración de transcripción incluye `transcription.folder` (relativa al
 directorio de ejecución, salvo que sea absoluta), `transcription.api_endpoint`,
-`transcription.api_key`, `transcription.model`, `transcription.prompt` y
-`transcription.extra_params`. Los parámetros adicionales se escriben como un
+`transcription.api_key`, `transcription.model`, `transcription.prompt`,
+`transcription.extra_params`, `transcription.silence_db`,
+`transcription.min_speech_seconds` y `transcription.delete_silent_audio`. Los
+parámetros adicionales se escriben como un
 objeto JSON entre comillas, por ejemplo `'{"language": "es"}'`. La clave API
 se envía como `Authorization: Bearer ...` si está configurada. El endpoint debe
 aceptar una solicitud multipart con los campos `file` y `model`, como en el
@@ -135,7 +145,7 @@ ejemplo de API de audio de OpenAI/Ollama.
    genera PCM sin comprimir y actualiza la cabecera durante la grabación.
 6. Cada 300 segundos (configurable con `--split-seconds` o
    `capture.split_seconds`) cierra el fichero y empieza otro con un nombre
-   basado en la nueva marca de tiempo (`grabacion-AAAAMMDD-HHMMSS.ogg`).
+   basado en la nueva marca de tiempo (`AAAAMMDD-HHMMSS.ogg`).
    `duration` sigue limitando la duración total; usa
    `--split-seconds 0` si no quieres particiones.
 

@@ -5,9 +5,12 @@
 from __future__ import annotations
 
 import argparse
+import array
 import fcntl
+import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import subprocess
@@ -15,6 +18,7 @@ import signal
 import tempfile
 import time
 import uuid
+import wave
 from urllib.parse import urlsplit
 
 from stenographer import load_config
@@ -38,6 +42,39 @@ def form_value(value: object) -> str:
     return str(value)
 
 
+class SilentAudioError(RuntimeError):
+    """El audio no contiene suficiente señal por encima del umbral de ruido."""
+
+
+def audio_has_speech(wav_path: str, threshold_db: float, min_seconds: float) -> bool:
+    """Comprueba si hay al menos min_seconds de audio por encima de threshold_db."""
+    if min_seconds <= 0:
+        return True
+    try:
+        with wave.open(wav_path, "rb") as wav_file:
+            rate = wav_file.getframerate()
+            channels = wav_file.getnchannels()
+            width = wav_file.getsampwidth()
+            raw = wav_file.readframes(wav_file.getnframes())
+    except (OSError, wave.Error):
+        return True
+    if width != 2 or channels != 1:
+        return True
+    samples = array.array("h")
+    samples.frombytes(raw[:len(raw) // 2 * 2])
+    window = max(1, rate // 10)              # ventanas de 100 ms
+    threshold = 32768.0 * (10.0 ** (threshold_db / 20.0))
+    needed = max(1, math.ceil(min_seconds / (window / float(rate))))
+    active = 0
+    for start in range(0, len(samples) - window + 1, window):
+        chunk = samples[start:start + window]
+        if sum(v * v for v in chunk) / window >= threshold * threshold:
+            active += 1
+            if active >= needed:
+                return True
+    return False
+
+
 def request_transcription(audio_path: str, config: dict[str, object]) -> bytes:
     """Normaliza a WAV mono/16 kHz y la envía en multipart al endpoint."""
     with tempfile.NamedTemporaryFile(suffix=".wav", prefix="stenographer-audio-",
@@ -48,6 +85,7 @@ def request_transcription(audio_path: str, config: dict[str, object]) -> bytes:
             conversion = subprocess.run(
                 ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
                  "-i", audio_path, "-vn", "-ar", "16000", "-ac", "1",
+                 "-af", "highpass=f=80,lowpass=f=7600",
                  "-c:a", "pcm_s16le", "-f", "wav", upload_path],
                 capture_output=True, text=True, timeout=600,
             )
@@ -56,6 +94,9 @@ def request_transcription(audio_path: str, config: dict[str, object]) -> bytes:
         if conversion.returncode != 0:
             detail = conversion.stderr.strip()[-1000:]
             raise RuntimeError(f"ffmpeg no pudo preparar el audio: {detail or 'error desconocido'}")
+        if not audio_has_speech(upload_path, float(config["silence_db"]),
+                                float(config["min_speech_seconds"])):
+            raise SilentAudioError("sin voz detectable")
 
         endpoint = urlsplit(str(config["api_endpoint"]))
         if endpoint.scheme not in ("http", "https") or not endpoint.hostname:
@@ -125,13 +166,20 @@ def request_transcription(audio_path: str, config: dict[str, object]) -> bytes:
 
 def daily_text_path(transcription_folder: str, timestamp: float) -> str:
     date = time.strftime("%Y%m%d", time.localtime(timestamp))
-    return os.path.join(transcription_folder, f"transcription-{date}.txt")
+    return os.path.join(transcription_folder, f"{date}.txt")
 
 
-def transcript_line(timestamp: float, transcript: str) -> str:
-    stamp = time.strftime("%d/%m/%Y %H:%M", time.localtime(timestamp))
+def transcriber_lock_path(watch_folder: str) -> str:
+    """Bloqueo fuera de la carpeta vigilada para que no se pierda al vaciarla."""
+    digest = hashlib.sha256(os.path.realpath(watch_folder).encode("utf-8")).hexdigest()[:16]
+    return os.path.join(tempfile.gettempdir(),
+                        f"stenographer-transcriber-{os.getuid()}-{digest}.lock")
+
+
+def transcript_line(audio_path: str, transcript: str) -> str:
+    audio_name = os.path.basename(audio_path)
     text = " ".join(transcript.split())
-    return f"[{stamp}] {text}\n"
+    return f"[{audio_name}] {text}\n"
 
 
 def load_processed(folder: str) -> set[str]:
@@ -165,14 +213,50 @@ def save_processed(folder: str, processed: set[str]) -> None:
             os.unlink(temp_path)
 
 
+def audio_unchanged(audio_path: str, stable_stat: os.stat_result) -> bool:
+    try:
+        current_stat = os.stat(audio_path)
+    except OSError:
+        return False
+    return (current_stat.st_size, current_stat.st_mtime_ns) == (
+        stable_stat.st_size, stable_stat.st_mtime_ns)
+
+
+def has_words(transcript: str) -> bool:
+    return any(char.isalnum() for char in transcript)
+
+
+def delete_audio(audio_path: str, stable_stat: os.stat_result) -> str:
+    """Devuelve 'deleted', 'changed' o 'failed'."""
+    if not audio_unchanged(audio_path, stable_stat):
+        log(f"El audio {audio_path} cambió antes de borrarlo; no se elimina")
+        return "changed"
+    try:
+        os.unlink(audio_path)
+    except FileNotFoundError:
+        return "deleted"
+    except OSError as exc:
+        log(f"No se pudo eliminar el audio {audio_path}: {exc}")
+        return "failed"
+    return "deleted"
+
+
 def transcribe_file(audio_path: str, transcription_folder: str,
                     config: dict[str, object],
-                    stable_stat: os.stat_result) -> bool:
+                    stable_stat: os.stat_result) -> str:
     """Envía un archivo por multipart y añade la transcripción al fichero diario.
 
-    Devuelve False si el audio cambió mientras se procesaba.
+    Devuelve 'saved', 'silent' si no hay voz, 'empty' si la transcripción no
+    contiene palabras o 'changed' si el audio cambió mientras se procesaba.
     """
-    response_body = request_transcription(audio_path, config)
+    try:
+        response_body = request_transcription(audio_path, config)
+    except SilentAudioError:
+        log(f"Sin voz detectable en {audio_path}; se omite la transcripción")
+        if not audio_unchanged(audio_path, stable_stat):
+            log(f"El audio {audio_path} cambió durante la transcripción; se volverá a esperar a que cierre")
+            return "changed"
+        return "silent"
 
     try:
         payload = json.loads(response_body.decode("utf-8"))
@@ -183,18 +267,28 @@ def transcribe_file(audio_path: str, transcription_folder: str,
         if not isinstance(transcript, str):
             raise RuntimeError("la respuesta JSON de la API no contiene el campo de texto 'text'")
 
-    current_stat = os.stat(audio_path)
-    if (current_stat.st_size, current_stat.st_mtime_ns) != (
-            stable_stat.st_size, stable_stat.st_mtime_ns):
+    if not audio_unchanged(audio_path, stable_stat):
         log(f"El audio {audio_path} cambió durante la transcripción; se volverá a esperar a que cierre")
-        return False
+        return "changed"
+
+    if not has_words(transcript):
+        log(f"Transcripción vacía en {audio_path}; se omite")
+        return "empty"
 
     os.makedirs(transcription_folder, exist_ok=True)
     text_path = daily_text_path(transcription_folder, stable_stat.st_mtime)
-    line = transcript_line(stable_stat.st_mtime, transcript)
-    with open(text_path, "a", encoding="utf-8", newline="") as text_file:
-        text_file.write(line)
-    return True
+    line = transcript_line(audio_path, transcript)
+    marker = f"[{os.path.basename(audio_path)}]"
+    with open(text_path, "a+", encoding="utf-8", newline="") as text_file:
+        fcntl.flock(text_file.fileno(), fcntl.LOCK_EX)
+        try:
+            text_file.seek(0)
+            if not any(existing.startswith(marker) for existing in text_file):
+                text_file.write(line)
+                text_file.flush()
+        finally:
+            fcntl.flock(text_file.fileno(), fcntl.LOCK_UN)
+    return "saved"
 
 
 def main() -> int:
@@ -216,7 +310,7 @@ def main() -> int:
 
     try:
         os.makedirs(watch_folder, exist_ok=True)
-        lock_file = open(os.path.join(watch_folder, ".transcriber.lock"), "a+")
+        lock_file = open(transcriber_lock_path(watch_folder), "a+")
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         log(f"Ya hay un transcriber vigilando {watch_folder}; no se inicia otro")
@@ -275,11 +369,31 @@ def main() -> int:
             if now - previous[2] < STABLE_SECONDS or now < retry_at.get(audio_path, 0):
                 continue
             try:
-                if transcribe_file(audio_path, transcription_folder, config, info):
-                    processed.add(audio_path)
-                    save_processed(transcription_folder, processed)
-                    log(f"Transcripción guardada: "
-                        f"{daily_text_path(transcription_folder, info.st_mtime)}")
+                result = transcribe_file(audio_path, transcription_folder, config, info)
+                if result in ("saved", "silent", "empty"):
+                    if result == "saved":
+                        processed.add(audio_path)
+                        save_processed(transcription_folder, processed)
+                        log(f"Transcripción guardada: "
+                            f"{daily_text_path(transcription_folder, info.st_mtime)}")
+                    else:
+                        reason = "falta de voz" if result == "silent" else "transcripción vacía"
+                        deleted = False
+                        if config["delete_silent_audio"]:
+                            deletion = delete_audio(audio_path, info)
+                            if deletion == "changed":
+                                observed.pop(audio_path, None)
+                                retry_at.pop(audio_path, None)
+                                continue
+                            deleted = deletion == "deleted"
+                        if deleted:
+                            processed.discard(audio_path)
+                            save_processed(transcription_folder, processed)
+                            log(f"Audio eliminado por {reason}: {audio_path}")
+                        else:
+                            processed.add(audio_path)
+                            save_processed(transcription_folder, processed)
+                            log(f"Audio omitido por {reason}: {audio_path}")
                     observed.pop(audio_path, None)
                     retry_at.pop(audio_path, None)
             except Exception as exc:

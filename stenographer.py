@@ -18,7 +18,7 @@ Sin dependencias de Python. Para la salida comprimida OGG/Opus se necesita ffmpe
 
 Ejemplos:
     ./stenographer.py --list
-    ./stenographer.py                          # todo -> grabacion-<fecha>.ogg
+    ./stenographer.py                          # todo -> <fecha>.ogg
     ./stenographer.py -o reunion.ogg
     ./stenographer.py --format wav -o reunion.wav
     ./stenographer.py --no-mics --monitors default   # solo lo que suena
@@ -76,11 +76,14 @@ CONFIG_DEFAULTS = {
     "model": "lfm3-omni",
     "prompt": None,
     "extra_params": {"language": "es"},
+    "silence_db": -40.0,
+    "min_speech_seconds": 0.5,
+    "delete_silent_audio": True,
 }
 CONFIG_TEMPLATE = """# Opciones predeterminadas de stenographer.py.
 # Los argumentos pasados por linea de comandos tienen prioridad.
 output:
-  file: null              # Ruta de salida; null crea grabacion-<fecha>.ogg.
+  file: null              # Ruta de salida; null crea <fecha>.ogg.
   format: ogg              # ogg (Opus comprimido) o wav (PCM sin comprimir).
 
 capture:
@@ -105,12 +108,15 @@ backend:
   type: auto                # auto, pipewire o pulse.
 
 transcription:
-  folder: transcriptions    # Destino de transcription-AAAAMMDD.txt; relativo al directorio actual o ruta absoluta.
+  folder: transcriptions    # Destino de AAAAMMDD.txt; relativo al directorio actual o ruta absoluta.
   api_endpoint: http://localhost:11434/v1/audio/transcriptions
   api_key: null              # Clave opcional; se envia como Authorization: Bearer.
   model: lfm3-omni           # Modelo esperado por el endpoint.
   prompt: null               # Instrucciones opcionales para transcribir.
   extra_params: '{"language": "es"}' # Campos multipart adicionales en formato JSON.
+  silence_db: -40            # Volumen minimo (dBFS) por ventana de 100 ms para considerar voz.
+  min_speech_seconds: 0.5    # Segundos minimos con voz para transcribir un audio.
+  delete_silent_audio: true  # Borrar audios sin voz o cuya transcripcion quede vacia.
 """
 CONFIG_SECTION_KEYS = {
     "output.file": "output", "output.folder": "store_folder",
@@ -130,6 +136,9 @@ CONFIG_SECTION_KEYS = {
     "transcription.model": "model",
     "transcription.prompt": "prompt",
     "transcription.extra_params": "extra_params",
+    "transcription.silence_db": "silence_db",
+    "transcription.min_speech_seconds": "min_speech_seconds",
+    "transcription.delete_silent_audio": "delete_silent_audio",
 }
 CONFIG_SECTIONS = {"output", "capture", "devices", "backend", "transcription"}
 
@@ -632,11 +641,11 @@ def segment_path(path: str) -> str:
     """Devuelve la ruta con marca de tiempo de una partición posterior."""
     directory, filename = os.path.split(path)
     stem, extension = os.path.splitext(filename)
-    prefix = re.sub(r"-\d{8}-\d{6}(?:-\d+)?$", "", stem) or "grabacion"
+    prefix = re.sub(r"(?:^|-)\d{8}-\d{6}(?:-\d+)?$", "", stem)
     stamp = time.time()
     while True:
         stamp_text = time.strftime("%Y%m%d-%H%M%S", time.localtime(stamp))
-        name = f"{prefix}-{stamp_text}{extension}"
+        name = f"{prefix}-{stamp_text}{extension}" if prefix else f"{stamp_text}{extension}"
         candidate = os.path.join(directory, name) if directory else name
         if not os.path.exists(candidate):
             return candidate
@@ -672,7 +681,7 @@ def record(backend: Backend, args: argparse.Namespace) -> int:
         return 2
 
     extension = "ogg" if args.format == "ogg" else "wav"
-    output_name = args.output or time.strftime(f"grabacion-%Y%m%d-%H%M%S.{extension}")
+    output_name = args.output or time.strftime(f"%Y%m%d-%H%M%S.{extension}")
     if os.path.isabs(output_name):
         out_path = output_name
     else:
@@ -980,7 +989,9 @@ def _valid_config_type(key: str, value: object) -> bool:
         return isinstance(value, int) and not isinstance(value, bool)
     if key == "rescan":
         return isinstance(value, (int, float)) and not isinstance(value, bool)
-    if key in ("no_mics", "no_speakers"):
+    if key in ("silence_db", "min_speech_seconds"):
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if key in ("no_mics", "no_speakers", "delete_silent_audio"):
         return isinstance(value, bool)
     return isinstance(value, str)
 
@@ -1022,7 +1033,7 @@ ejemplos:
         epilog=epilog,
     )
     p.add_argument("-o", "--output", metavar="FICHERO",
-                   help="fichero de salida (por defecto: grabacion-AAAAMMDD-HHMMSS.ogg)")
+                   help="fichero de salida (por defecto: AAAAMMDD-HHMMSS.ogg)")
     p.add_argument("--store-folder", default=None, metavar="CARPETA",
                    help="carpeta donde guardar las grabaciones (por defecto: reccordings)")
     p.add_argument("--format", choices=("ogg", "wav"), default=None,

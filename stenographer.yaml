@@ -1,7 +1,7 @@
 # Opciones predeterminadas de stenographer.py.
 # Los argumentos pasados por linea de comandos tienen prioridad.
 output:
-  file: null              # Ruta de salida; null crea grabacion-<fecha>.ogg.
+  file: null              # Ruta de salida; null crea <fecha>.ogg.
   format: ogg              # ogg (Opus comprimido) o wav (PCM sin comprimir).
 
 capture:
@@ -26,9 +26,12 @@ backend:
   type: auto                # auto, pipewire o pulse.
 
 transcription:
-  folder: transcriptions     # Destino de transcription-AAAAMMDD.txt; relativo al directorio actual o ruta absoluta.
+  folder: transcriptions     # Destino de AAAAMMDD.txt; relativo al directorio actual o ruta absoluta.
   api_endpoint: http://localhost:11434/v1/audio/transcriptions
   api_key: null              # Clave opcional; se envia como Authorization: Bearer.
   model: lfm3-omni           # Modelo esperado por el endpoint.
   prompt: null               # Instrucciones opcionales para transcribir.
   extra_params: '{"language": "es"}' # Campos multipart adicionales en formato JSON.
+  silence_db: -40            # Volumen minimo (dBFS) por ventana de 100 ms para considerar voz.
+  min_speech_seconds: 0.5    # Segundos minimos con voz para transcribir un audio.
+  delete_silent_audio: true  # Borrar audios sin voz o cuya transcripcion quede vacia.
